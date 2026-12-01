@@ -1,5 +1,12 @@
 # @cordn/cli
 
+## 0.10.1
+
+### Patch Changes
+
+- a2a4e86: Bump `@contextvm/sdk` to `^0.14.4`, which splits CEP-41 chunks against the complete published event and refuses permanently oversized events instead of retrying forever. Also align `zod` on `^4.6.7` so the workspace resolves a single `@contextvm/mcp-sdk` instance.
+- ade2008: Fragment oversized CEP-41 group-message records before relay publication and reassemble newline-delimited records in the CLI. Backlog replay and live delivery now tolerate single MLS messages larger than strfry's 128 KiB WebSocket frame limit, while legacy complete-record chunks remain accepted.
+
 ## 0.10.0
 
 ### Minor Changes
