@@ -199,6 +199,8 @@ function mapGroupMessage(
 // ponytail: WeakMap so entries GC with the record once queues drain; bounded by
 // in-flight messages, not message history.
 const wireMessageByRecord = new WeakMap<GroupMessageRecord, string>();
+const OPEN_STREAM_RECORD_THRESHOLD_CHARS = 120_000;
+const OPEN_STREAM_FRAGMENT_CHARS = 8_000;
 
 function encodeWireMessage(record: GroupMessageRecord): string {
   const cached = wireMessageByRecord.get(record);
@@ -694,7 +696,22 @@ export class CoordinatorAdapter {
           break;
         }
 
-        await stream.write(encodeWireMessage(record));
+        const wireMessage = `${encodeWireMessage(record)}\n`;
+        if (wireMessage.length <= OPEN_STREAM_RECORD_THRESHOLD_CHARS) {
+          await stream.write(wireMessage);
+        } else {
+          // Conservative for UTF-8/JSON escaping and NIP-44 on older SDKs;
+          // newer SDKs additionally size each final published event.
+          for (
+            let offset = 0;
+            offset < wireMessage.length;
+            offset += OPEN_STREAM_FRAGMENT_CHARS
+          ) {
+            await stream.write(
+              wireMessage.slice(offset, offset + OPEN_STREAM_FRAGMENT_CHARS),
+            );
+          }
+        }
       }
 
       cleanupSubscriptions("complete");

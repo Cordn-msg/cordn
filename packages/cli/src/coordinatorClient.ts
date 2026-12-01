@@ -119,6 +119,43 @@ function transportEncryptionOptions(
     : { encryptionMode: EncryptionMode.DISABLED };
 }
 
+const OPEN_STREAM_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+const OPEN_STREAM_MAX_BUFFERED_CHUNKS = 256;
+
+function parseWireGroupMessage(value: string): GroupMessage {
+  return groupMessageSchema.parse(JSON.parse(value));
+}
+
+/** @internal Accepts legacy one-record chunks and newline-delimited fragments. */
+export async function* decodeGroupMessageStream(
+  chunks: AsyncIterable<{ value: string }>,
+): AsyncGenerator<GroupMessage> {
+  let buffer = "";
+
+  for await (const chunk of chunks) {
+    buffer += chunk.value;
+
+    let newlineIndex = buffer.indexOf("\n");
+    while (newlineIndex >= 0) {
+      const record = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      if (record.length > 0) yield parseWireGroupMessage(record);
+      newlineIndex = buffer.indexOf("\n");
+    }
+
+    if (buffer.trim().length === 0) continue;
+    try {
+      const record = parseWireGroupMessage(buffer);
+      yield record;
+      buffer = "";
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+
+  if (buffer.trim().length > 0) yield parseWireGroupMessage(buffer);
+}
+
 export class cordnClient implements coordinatorClient {
   static readonly DEFAULT_RELAYS = [...DEFAULT_RELAY_URLS];
   private readonly stableClient: Client;
@@ -182,6 +219,10 @@ export class cordnClient implements coordinatorClient {
       ...transport,
       openStream: {
         enabled: true,
+        policy: {
+          maxBufferedChunksPerStream: OPEN_STREAM_MAX_BUFFERED_CHUNKS,
+          maxBufferedBytesPerStream: OPEN_STREAM_MAX_BUFFERED_BYTES,
+        },
       },
       oversizedTransfer: {
         enabled: true,
@@ -200,6 +241,10 @@ export class cordnClient implements coordinatorClient {
       ...transport,
       openStream: {
         enabled: true,
+        policy: {
+          maxBufferedChunksPerStream: OPEN_STREAM_MAX_BUFFERED_CHUNKS,
+          maxBufferedBytesPerStream: OPEN_STREAM_MAX_BUFFERED_BYTES,
+        },
       },
       oversizedTransfer: {
         enabled: true,
@@ -411,9 +456,7 @@ export class cordnClient implements coordinatorClient {
 
     const stream: AsyncIterable<GroupMessage> = {
       async *[Symbol.asyncIterator]() {
-        for await (const chunk of call.stream) {
-          yield groupMessageSchema.parse(JSON.parse(chunk.value));
-        }
+        yield* decodeGroupMessageStream(call.stream);
       },
     };
 
