@@ -345,10 +345,19 @@ describe("oversized open-stream records (CEP-41)", () => {
           gid: "oversized-open-stream-group",
         }).structuredContent;
 
+        const eventCountBeforeReplay = relayHub.getEvents().length;
         const subscription = await bobClient.SubscribeManyGroupMessages({
           groups: [{ gid: posted.gid }],
         });
         void subscription.result.catch(() => undefined);
+
+        // Let the complete replay queue up before consuming it. The 8KB
+        // compatibility fragments exceed the SDK's default 64-chunk queue.
+        await expect
+          .poll(() => relayHub.getEvents().length - eventCountBeforeReplay, {
+            timeout: 20_000,
+          })
+          .toBeGreaterThan(90);
         const iterator = subscription.stream[Symbol.asyncIterator]();
         const first = await resolveWithin(
           iterator.next(),

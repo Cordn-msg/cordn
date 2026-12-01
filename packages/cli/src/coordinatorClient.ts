@@ -120,6 +120,7 @@ function transportEncryptionOptions(
 }
 
 const OPEN_STREAM_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+const OPEN_STREAM_MAX_BUFFERED_CHUNKS = 256;
 
 function parseWireGroupMessage(value: string): GroupMessage {
   return groupMessageSchema.parse(JSON.parse(value));
@@ -219,6 +220,7 @@ export class cordnClient implements coordinatorClient {
       openStream: {
         enabled: true,
         policy: {
+          maxBufferedChunksPerStream: OPEN_STREAM_MAX_BUFFERED_CHUNKS,
           maxBufferedBytesPerStream: OPEN_STREAM_MAX_BUFFERED_BYTES,
         },
       },
@@ -240,6 +242,7 @@ export class cordnClient implements coordinatorClient {
       openStream: {
         enabled: true,
         policy: {
+          maxBufferedChunksPerStream: OPEN_STREAM_MAX_BUFFERED_CHUNKS,
           maxBufferedBytesPerStream: OPEN_STREAM_MAX_BUFFERED_BYTES,
         },
       },
