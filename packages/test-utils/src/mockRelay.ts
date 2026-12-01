@@ -15,9 +15,14 @@ export class MockRelayHub {
   private subscriptions = new Map<number, SubscriptionEntry>();
   private nextSubscriptionId = 1;
   private nextOwnerId = 1;
+  private readonly maxPublishedEventBytes?: number;
 
-  public constructor(relayUrls: string[] = ["memory://relay"]) {
+  public constructor(
+    relayUrls: string[] = ["memory://relay"],
+    maxPublishedEventBytes?: number,
+  ) {
     this.relayUrls = [...relayUrls];
+    this.maxPublishedEventBytes = maxPublishedEventBytes;
   }
 
   public createRelayHandler(): MockRelayHandler {
@@ -34,6 +39,18 @@ export class MockRelayHub {
   }
 
   public publish(event: NostrEvent): void {
+    const frameBytes = new TextEncoder().encode(
+      JSON.stringify(["EVENT", event]),
+    ).byteLength;
+    if (
+      this.maxPublishedEventBytes !== undefined &&
+      frameBytes > this.maxPublishedEventBytes
+    ) {
+      throw new Error(
+        `EVENT frame size ${frameBytes} exceeds relay limit ${this.maxPublishedEventBytes}`,
+      );
+    }
+
     this.events.push(event);
 
     for (const subscription of this.subscriptions.values()) {

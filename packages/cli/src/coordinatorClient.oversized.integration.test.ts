@@ -303,3 +303,82 @@ describe("oversized catch-up transfer (CEP-22)", () => {
     }
   }, 30_000);
 });
+
+describe("oversized open-stream records (CEP-41)", () => {
+  const clients: cordnClient[] = [];
+
+  afterEach(async () => {
+    await Promise.allSettled(
+      clients.splice(0).map((client) => client.disconnect()),
+    );
+  });
+
+  for (const encryptionMode of [
+    EncryptionMode.DISABLED,
+    EncryptionMode.OPTIONAL,
+  ]) {
+    test(`a 561KB record survives replay and live delivery within a 128KiB relay limit (${encryptionMode})`, async () => {
+      const relayHub = new MockRelayHub(["memory://relay"], 128 * 1024);
+      const serverSigner = new PrivateKeySigner();
+      const serverPubkey = await serverSigner.getPublicKey();
+      const server = await connectServer({
+        signer: serverSigner,
+        relayHandler: relayHub.createRelayHandler(),
+      });
+
+      try {
+        const scenario = await createThreeActorGroupScenario();
+        const bobClient = await createClient({
+          privateKey: scenario.bob.actor.secretKey,
+          serverPubkey,
+          relayHandler: relayHub.createRelayHandler(),
+          encryptionMode,
+        });
+        clients.push(bobClient);
+
+        const created = await createApplicationMessageBytes({
+          state: scenario.alice.state,
+          plaintext: "x".repeat(561_358),
+        });
+        const posted = server.adapter.postGroupMessage({
+          msg_64: encodeBase64(created.encodedMessage),
+          gid: "oversized-open-stream-group",
+        }).structuredContent;
+
+        const subscription = await bobClient.SubscribeManyGroupMessages({
+          groups: [{ gid: posted.gid }],
+        });
+        void subscription.result.catch(() => undefined);
+        const iterator = subscription.stream[Symbol.asyncIterator]();
+        const first = await resolveWithin(
+          iterator.next(),
+          20_000,
+          "oversized subscription replay",
+        );
+
+        expect(first.done).toBe(false);
+        if (first.done) throw new Error("Subscription closed before replay");
+        expect(first.value.cursor).toBe(posted.cursor);
+        expect(first.value.msg_64).toBe(encodeBase64(created.encodedMessage));
+
+        const livePosted = server.adapter.postGroupMessage({
+          msg_64: encodeBase64(created.encodedMessage),
+          gid: posted.gid,
+        }).structuredContent;
+        const second = await resolveWithin(
+          iterator.next(),
+          20_000,
+          "oversized live subscription delivery",
+        );
+        expect(second.done).toBe(false);
+        if (second.done)
+          throw new Error("Subscription closed before live delivery");
+        expect(second.value.cursor).toBe(livePosted.cursor);
+        expect(second.value.msg_64).toBe(encodeBase64(created.encodedMessage));
+        await subscription.abort("test complete");
+      } finally {
+        await server.transport.close();
+      }
+    }, 45_000);
+  }
+});
