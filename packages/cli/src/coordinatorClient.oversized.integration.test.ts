@@ -351,13 +351,12 @@ describe("oversized open-stream records (CEP-41)", () => {
         });
         void subscription.result.catch(() => undefined);
 
-        // Let the complete replay queue up before consuming it. The 8KB
-        // compatibility fragments exceed the SDK's default 64-chunk queue.
+        // Let several SDK-sized replay events queue before consuming them.
         await expect
           .poll(() => relayHub.getEvents().length - eventCountBeforeReplay, {
             timeout: 20_000,
           })
-          .toBeGreaterThan(90);
+          .toBeGreaterThan(8);
         const iterator = subscription.stream[Symbol.asyncIterator]();
         const first = await resolveWithin(
           iterator.next(),

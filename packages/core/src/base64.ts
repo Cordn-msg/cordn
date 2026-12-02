@@ -29,12 +29,16 @@ export function encodeBase64(value: Uint8Array): string {
 export function assertNonEmptyBase64(
   value: string,
   fieldName: string,
+  maxBytes?: number,
 ): Uint8Array {
   const decoded = decodeBase64(value);
   if (decoded.length === 0) {
     throw new Error(
       `Invalid ${fieldName}: base64 payload decoded to empty bytes`,
     );
+  }
+  if (maxBytes !== undefined && decoded.length > maxBytes) {
+    throw new Error(`Invalid ${fieldName}: payload exceeds ${maxBytes} bytes`);
   }
 
   return decoded;

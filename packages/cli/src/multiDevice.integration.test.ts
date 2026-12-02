@@ -1807,8 +1807,9 @@ describe("multi-device synchronization", () => {
       await device2.updateGroupMetadata(d2alias, { name: "FromDevice2" });
 
       // Force the rank inputs to disagree: alice's document cursor strictly
-      // greater, its address strictly smaller. Re-sealing flips the address
-      // (fresh nonce per seal) until the orders oppose each other.
+      // greater, its rank address strictly smaller. Rank addresses are
+      // explicit below; random content addresses stay limited to storage.
+
       alice.getGroup("g").fetchCursor = 10;
       device2.getGroup(d2alias).fetchCursor = 1;
       const pubA = await publishGroupDocument({
@@ -1817,25 +1818,12 @@ describe("multi-device synchronization", () => {
         gid,
         prev: pub0.address,
       });
-      let pubB = await publishGroupDocument({
+      const pubB = await publishGroupDocument({
         session: device2,
         mediaStore,
         gid,
         prev: pub0.address,
       });
-      for (
-        let attempt = 0;
-        attempt < 50 && pubB.address <= pubA.address;
-        attempt += 1
-      ) {
-        pubB = await publishGroupDocument({
-          session: device2,
-          mediaStore,
-          gid,
-          prev: pub0.address,
-        });
-      }
-      expect(pubB.address > pubA.address).toBe(true); // address favors B…
 
       const docA = await pullGroupDoc(
         device2,
@@ -1857,9 +1845,17 @@ describe("multi-device synchronization", () => {
       // third-party traffic. Cursor dominates — B's holder adopts A despite
       // B's greater address, and A's holder ignores B despite it.
       const aliceBranch = encode(clientStateEncoder, alice.getGroup("g").state);
-      for (const [seedAddress, thenAddress, thenOutcome] of [
-        [pubA.address, pubB.address, "skipped"],
-        [pubB.address, pubA.address, "fork-resolved"],
+      const rankA = "0".repeat(64);
+      const rankB = "f".repeat(64);
+      for (const [
+        seedAddress,
+        seedRank,
+        thenAddress,
+        thenRank,
+        thenOutcome,
+      ] of [
+        [pubA.address, rankA, pubB.address, rankB, "skipped"],
+        [pubB.address, rankB, pubA.address, rankA, "fork-resolved"],
       ] as const) {
         const device = new CliSession({
           privateKey: alice.privateKey,
@@ -1874,7 +1870,7 @@ describe("multi-device synchronization", () => {
           mediaStore,
           addressToUrl,
         );
-        expect(await reconcileGroupDocument(device, seedDoc, seedAddress)).toBe(
+        expect(await reconcileGroupDocument(device, seedDoc, seedRank)).toBe(
           "seeded",
         );
         const thenDoc = await pullGroupDoc(
@@ -1883,7 +1879,7 @@ describe("multi-device synchronization", () => {
           mediaStore,
           addressToUrl,
         );
-        expect(await reconcileGroupDocument(device, thenDoc, thenAddress)).toBe(
+        expect(await reconcileGroupDocument(device, thenDoc, thenRank)).toBe(
           thenOutcome,
         );
         const state = device.getGroup(device.listGroups()[0]!.alias).state;

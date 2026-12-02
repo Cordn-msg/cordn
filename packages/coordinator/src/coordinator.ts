@@ -10,6 +10,7 @@ import type {
   PostGroupMessageInput,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,
+  IterateGroupMessagesInput,
   StoreJoinRequestInput,
   SubscribeGroupMessagesInput,
   SubscribeManyGroupMessagesInput,
@@ -198,6 +199,17 @@ export class Coordinator {
     return this.storage.listAllKeyPackages();
   }
 
+  iterateAllKeyPackages(
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<PublishedKeyPackageRecord> {
+    return this.storage.iterateAllKeyPackages(afterSequence, beforeSequence);
+  }
+
+  getLastKeyPackageSequence(): number {
+    return this.storage.getLastKeyPackageSequence();
+  }
+
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {
     return this.storage.getKeyPackage(keyPackageRef);
   }
@@ -248,6 +260,29 @@ export class Coordinator {
     return this.storage.fetchPendingWelcomes(targetStablePubkey, consumed);
   }
 
+  consumePendingWelcomes(
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ): void {
+    this.storage.consumePendingWelcomes(targetStablePubkey, consumed);
+  }
+
+  iteratePendingWelcomes(
+    targetStablePubkey: string,
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<WelcomeQueueRecord> {
+    return this.storage.iteratePendingWelcomes(
+      targetStablePubkey,
+      afterSequence,
+      beforeSequence,
+    );
+  }
+
+  getLastWelcomeSequence(targetStablePubkey: string): number {
+    return this.storage.getLastWelcomeSequence(targetStablePubkey);
+  }
+
   deleteExpiredWelcomes(maxAgeThreshold: number): number {
     return this.storage.deleteExpiredWelcomes(maxAgeThreshold);
   }
@@ -276,6 +311,29 @@ export class Coordinator {
     consumed?: ConsumedJoinRequestRef[],
   ): JoinRequestRecord[] {
     return this.storage.fetchPendingJoinRequests(groupId, consumed);
+  }
+
+  consumePendingJoinRequests(
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ): void {
+    this.storage.consumePendingJoinRequests(groupId, consumed);
+  }
+
+  iteratePendingJoinRequests(
+    groupId: string,
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<JoinRequestRecord> {
+    return this.storage.iteratePendingJoinRequests(
+      groupId,
+      afterSequence,
+      beforeSequence,
+    );
+  }
+
+  getLastJoinRequestSequence(groupId: string): number {
+    return this.storage.getLastJoinRequestSequence(groupId);
   }
 
   fetchManyPendingJoinRequests(
@@ -307,6 +365,12 @@ export class Coordinator {
 
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[] {
     return this.storage.fetchGroupMessages(input);
+  }
+
+  iterateGroupMessages(
+    input: IterateGroupMessagesInput,
+  ): Iterable<GroupMessageRecord> {
+    return this.storage.iterateGroupMessages(input);
   }
 
   fetchManyGroupMessages(

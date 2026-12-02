@@ -1,0 +1,32 @@
+---
+"@cordn/core": minor
+"@cordn/coordinator": minor
+"@cordn/cli": minor
+"@cordn/server": minor
+---
+
+Bound coordinator reads and harden inbound requests.
+
+`msg_fetch_many`, `kp_list`, `welcome_take`, and `join_request_take_many` now
+share one opt-in page model: a positive `limit`, a count and encoded-byte
+budget, and a self-contained `next` continuation that clients echo back.
+Omitting `limit` keeps the legacy complete response, so existing callers see no
+change. Cursors are opaque coordinator insertion sequences (numeric
+`(gid, after)` for messages), which keeps a page correct when the record behind
+an earlier cursor was consumed, removed, or retired. Every continuation retains
+the first page's high-water bound, so concurrent writes cannot make catch-up
+unbounded. An individually oversized MLS record is returned alone rather than
+split or skipped.
+
+Storage gained lazy keyset reads in both backends, so a bounded page no longer
+materializes the rest of the queue. `consumed` acks are still retired before the
+first page is read, and the CLI now splits ack backlogs larger than the
+per-request cap across several calls while following all pages transparently.
+
+Inbound requests are bounded: pages, groups, acks and key-package removals per
+request (500 each), MLS payloads (1 MiB decoded), key packages (64 KiB decoded),
+and identifier lengths. Opaque continuation cursors sent without `limit` and
+duplicate group ids are rejected instead of silently ignored.
+
+Cordn no longer fragments stream records itself: it writes one
+newline-delimited record per CEP-41 write and leaves chunk sizing to the SDK.

@@ -22,7 +22,10 @@ import {
 import { CoordinatorAdapter } from "./coordinatorMethods.ts";
 import { encodeBase64 } from "@cordn/core";
 import type { ServerLogger } from "./logger.ts";
-import { subscribeManyGroupMessagesInputSchema } from "@cordn/core";
+import {
+  MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+  subscribeManyGroupMessagesInputSchema,
+} from "@cordn/core";
 
 const TEST_ABUSE_PROTECTION = {
   rateLimit: {
@@ -224,6 +227,28 @@ describe("CoordinatorAdapter", () => {
       listed.structuredContent.keyPackages.map((entry) => entry.pk),
     ).toEqual([alice.actor.stablePubkey, bob.actor.stablePubkey]);
 
+    const firstPage = adapter.listAvailableKeyPackages({ limit: 1 });
+    expect(firstPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
+      "kp-ref-alice",
+    );
+    // Cursors are opaque storage sequences, not key package refs.
+    expect(firstPage.structuredContent.next?.cursor).toMatch(/^\d+:\d+$/);
+    expect(firstPage.structuredContent.next?.limit).toBe(1);
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-ref-bob-later",
+        kp_64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+      },
+      createExtra(bob.actor.stablePubkey, bobEvent.id),
+    );
+    const secondPage = adapter.listAvailableKeyPackages({
+      ...firstPage.structuredContent.next,
+    });
+    expect(secondPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
+      "kp-ref-bob",
+    );
+    expect(secondPage.structuredContent.next).toBeUndefined();
+
     const consumed = adapter.consumeKeyPackage({
       id: alice.actor.stablePubkey,
     });
@@ -424,6 +449,380 @@ describe("CoordinatorAdapter", () => {
       gid: "encrypted-topic",
       msg_64: encodeBase64(encryptedOpaque),
     });
+  });
+
+  test("paginates multi-group fetches without mixing group cursors", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (const [gid, count] of [
+      ["alpha", 3],
+      ["beta", 2],
+    ] as const) {
+      for (let index = 0; index < count; index += 1) {
+        adapter.postGroupMessage({
+          gid,
+          msg_64: encodeBase64(Uint8Array.from([index + 1])),
+        });
+      }
+    }
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "alpha" }, { gid: "beta" }, { gid: "empty" }],
+      limit: 2,
+    });
+    expect(
+      first.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([
+      ["alpha", 1],
+      ["alpha", 2],
+    ]);
+
+    adapter.postGroupMessage({
+      gid: "alpha",
+      msg_64: encodeBase64(Uint8Array.from([4])),
+    });
+    adapter.postGroupMessage({
+      gid: "beta",
+      msg_64: encodeBase64(Uint8Array.from([3])),
+    });
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([
+      ["alpha", 3],
+      ["beta", 1],
+    ]);
+
+    const third = adapter.fetchManyGroupMessages({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([["beta", 2]]);
+    expect(third.structuredContent.next).toBeUndefined();
+
+    const legacy = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "alpha" }, { gid: "beta" }, { gid: "empty" }],
+    });
+    expect(legacy.structuredContent.messages).toHaveLength(7);
+    expect(legacy.structuredContent.next).toBeUndefined();
+  });
+
+  test("separates an exact 500-record page from record 501", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (let cursor = 1; cursor <= 501; cursor += 1) {
+      coordinator.postGroupMessage({
+        groupId: "page-boundary",
+        opaqueMessage: Uint8Array.from([1]),
+      });
+    }
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "page-boundary" }],
+      limit: 500,
+    });
+    expect(first.structuredContent.messages).toHaveLength(500);
+    expect(first.structuredContent.next?.groups).toEqual([
+      { gid: "page-boundary", after: 500, before: 502 },
+    ]);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([501]);
+    expect(second.structuredContent.next).toBeUndefined();
+  });
+
+  test("returns an individually oversized record alone and still advances", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    adapter.postGroupMessage({
+      gid: "large-page",
+      msg_64: encodeBase64(new Uint8Array(300 * 1024)),
+    });
+    adapter.postGroupMessage({
+      gid: "large-page",
+      msg_64: encodeBase64(Uint8Array.from([2])),
+    });
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "large-page" }],
+      limit: 10,
+    });
+    expect(first.structuredContent.messages).toHaveLength(1);
+    expect(first.structuredContent.next?.groups[0]?.after).toBe(1);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(second.structuredContent.messages[0]?.cursor).toBe(2);
+    expect(second.structuredContent.next).toBeUndefined();
+  });
+
+  test("keeps a group's position when its first record exceeds the remaining byte budget", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    adapter.postGroupMessage({
+      gid: "budget-small",
+      msg_64: encodeBase64(Uint8Array.from([1])),
+    });
+    adapter.postGroupMessage({
+      gid: "budget-large",
+      msg_64: encodeBase64(new Uint8Array(300 * 1024)),
+    });
+    adapter.postGroupMessage({
+      gid: "budget-large",
+      msg_64: encodeBase64(Uint8Array.from([2])),
+    });
+
+    // The small group finishes the page's byte budget, so the large group's
+    // first record is not taken at all and its continuation must not advance.
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "budget-small" }, { gid: "budget-large" }],
+      limit: 10,
+    });
+    expect(
+      first.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([["budget-small", 1]]);
+    expect(first.structuredContent.next?.groups).toEqual([
+      { gid: "budget-large", before: 3 },
+    ]);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([1]);
+    const third = adapter.fetchManyGroupMessages({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([2]);
+    expect(third.structuredContent.next).toBeUndefined();
+  });
+
+  test("paginates welcomes with opaque cursors and retires acks first", async () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const alice = await createMemberArtifacts(
+      createActor("alice-welcome-page"),
+    );
+    const bob = await createMemberArtifacts(createActor("bob-welcome-page"));
+    const cipherSuite = await getTestCiphersuite();
+    let aliceState = await createGroup({
+      context: { cipherSuite, authService: unsafeTestingAuthenticationService },
+      groupId: new TextEncoder().encode("group-welcome-page"),
+      keyPackage: alice.keyPackage,
+      privateKeyPackage: alice.privateKeyPackage,
+    });
+
+    const storedRefs: string[] = [];
+    for (const name of ["carol-page", "dave-page", "erin-page"]) {
+      const member = await createMemberArtifacts(createActor(name));
+      const fixture = await createWelcomeForNewMember({
+        senderState: aliceState,
+        member,
+      });
+      aliceState = fixture.senderState;
+      storedRefs.push(fixture.keyPackageRefHex);
+      adapter.storeWelcome({
+        target_pk: bob.actor.stablePubkey,
+        kp_ref: fixture.keyPackageRefHex,
+        welcome_64: encodeWelcomeAsBase64(fixture.welcome),
+      });
+    }
+
+    const legacy = adapter.fetchPendingWelcomes(
+      {},
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(legacy.structuredContent.welcomes.map((w) => w.kp_ref)).toEqual(
+      storedRefs,
+    );
+    expect(legacy.structuredContent.next).toBeUndefined();
+
+    const first = adapter.fetchPendingWelcomes(
+      { limit: 2 },
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(first.structuredContent.welcomes).toHaveLength(2);
+    expect(first.structuredContent.next?.cursor).toMatch(/^\d+:\d+$/);
+
+    const lateMember = await createMemberArtifacts(createActor("frank-page"));
+    const lateFixture = await createWelcomeForNewMember({
+      senderState: aliceState,
+      member: lateMember,
+    });
+    aliceState = lateFixture.senderState;
+    storedRefs.push(lateFixture.keyPackageRefHex);
+    adapter.storeWelcome({
+      target_pk: bob.actor.stablePubkey,
+      kp_ref: lateFixture.keyPackageRefHex,
+      welcome_64: encodeWelcomeAsBase64(lateFixture.welcome),
+    });
+
+    // A separate drain call retires the first page; its cursor remains valid.
+    adapter.fetchPendingWelcomes(
+      {
+        consumed: first.structuredContent.welcomes.map((welcome) => ({
+          kp_ref: welcome.kp_ref,
+          at: welcome.at,
+        })),
+        limit: 1,
+      },
+      createExtra(bob.actor.stablePubkey),
+    );
+    const second = adapter.fetchPendingWelcomes(
+      { ...first.structuredContent.next! },
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(second.structuredContent.welcomes.map((w) => w.kp_ref)).toEqual([
+      storedRefs[2],
+    ]);
+    expect(second.structuredContent.next).toBeUndefined();
+    expect(
+      adapter
+        .fetchPendingWelcomes({}, createExtra(bob.actor.stablePubkey))
+        .structuredContent.welcomes.map((w) => w.kp_ref),
+    ).toEqual(storedRefs.slice(2));
+  });
+
+  test("paginates join requests across groups with independent cursors", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (const [gid, count] of [
+      ["join-alpha", 3],
+      ["join-beta", 2],
+    ] as const) {
+      for (let index = 0; index < count; index += 1) {
+        coordinator.storeJoinRequest({
+          groupId: gid,
+          requesterStablePubkey: `${gid}-${index}`,
+          keyPackageRef: `kp-${gid}-${index}`,
+        });
+      }
+    }
+
+    const legacy = adapter.fetchManyPendingJoinRequests({
+      groups: [{ gid: "join-alpha" }, { gid: "join-beta" }],
+    });
+    expect(legacy.structuredContent.requests).toHaveLength(5);
+    expect(legacy.structuredContent.next).toBeUndefined();
+
+    const first = adapter.fetchManyPendingJoinRequests({
+      groups: [
+        { gid: "join-alpha" },
+        { gid: "join-beta" },
+        { gid: "join-empty" },
+      ],
+      limit: 2,
+    });
+    expect(
+      first.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([
+      ["join-alpha", "join-alpha-0"],
+      ["join-alpha", "join-alpha-1"],
+    ]);
+    expect(
+      first.structuredContent.next?.groups.map((group) => group.gid),
+    ).toEqual(["join-alpha", "join-beta", "join-empty"]);
+
+    for (const gid of ["join-alpha", "join-beta"]) {
+      coordinator.storeJoinRequest({
+        groupId: gid,
+        requesterStablePubkey: `${gid}-later`,
+        keyPackageRef: `kp-${gid}-later`,
+      });
+    }
+    const second = adapter.fetchManyPendingJoinRequests({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([
+      ["join-alpha", "join-alpha-2"],
+      ["join-beta", "join-beta-0"],
+    ]);
+
+    const third = adapter.fetchManyPendingJoinRequests({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([["join-beta", "join-beta-1"]]);
+    expect(third.structuredContent.next).toBeUndefined();
+  });
+
+  test("rejects malformed pagination cursors and unrequested acks", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const extra = createExtra("bob-page-guard");
+
+    expect(() =>
+      adapter.listAvailableKeyPackages({ limit: 2, cursor: "not-a-cursor" }),
+    ).toThrow("Invalid pagination cursor");
+    expect(() =>
+      adapter.fetchPendingWelcomes({ limit: 2, cursor: "1.5" }, extra),
+    ).toThrow("Invalid pagination cursor");
+    expect(() =>
+      adapter.fetchManyPendingJoinRequests({
+        groups: [{ gid: "guarded" }],
+        limit: 2,
+        consumed: [{ gid: "other-group", pk: "pk", at: 1 }],
+      }),
+    ).toThrow("Consumed join request belongs to an unrequested group");
+  });
+
+  test("enforces the decoded MLS payload ceiling exactly", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const atLimit = encodeBase64(
+      Uint8Array.from({ length: MAX_COORDINATOR_MLS_PAYLOAD_BYTES }, () => 7),
+    );
+
+    expect(
+      adapter.postGroupMessage({ gid: "payload-limit", msg_64: atLimit })
+        .structuredContent.cursor,
+    ).toBe(1);
+    expect(() =>
+      adapter.postGroupMessage({
+        gid: "payload-limit",
+        msg_64: encodeBase64(
+          Uint8Array.from(
+            { length: MAX_COORDINATOR_MLS_PAYLOAD_BYTES + 1 },
+            () => 7,
+          ),
+        ),
+      }),
+    ).toThrow("Invalid msg_64");
   });
 
   test("round-trips welcome after cursor hint through store/fetch contract", async () => {
@@ -891,6 +1290,43 @@ describe("CoordinatorAdapter", () => {
       structuredContent: { subscribed: true },
     });
     expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+  });
+
+  test("writes one oversized record per open-stream write", async () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    coordinator.postGroupMessage({
+      groupId: "single-write",
+      opaqueMessage: new Uint8Array(300 * 1024),
+    });
+    const writes: string[] = [];
+    const stream = {
+      isActive: true,
+      signal: new AbortController().signal,
+      async start() {},
+      async write(data: string) {
+        writes.push(data);
+        await stream.abort();
+      },
+      async close() {
+        this.isActive = false;
+      },
+      async abort() {
+        this.isActive = false;
+      },
+    };
+
+    await adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "single-write" }] },
+      { _meta: { stream } } as never,
+    );
+
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.endsWith("\n")).toBe(true);
+    expect(JSON.parse(writes[0] ?? "{}")).toMatchObject({
+      gid: "single-write",
+      cursor: 1,
+    });
   });
 
   test("multi-group subscription subscribes before backlog fetch to preserve setup-race messages", async () => {

@@ -5,6 +5,8 @@ import type { ConsumedJoinRequestRef, ConsumedWelcomeRef } from "@cordn/core";
 export type { ConsumedJoinRequestRef, ConsumedWelcomeRef };
 
 export interface PublishedKeyPackageRecord {
+  /** Internal insertion sequence used for opaque, deletion-safe pagination. */
+  sequence?: number;
   stablePubkey: string;
   keyPackage: KeyPackage;
   keyPackageRef: string;
@@ -14,6 +16,8 @@ export interface PublishedKeyPackageRecord {
 }
 
 export interface WelcomeQueueRecord {
+  /** Internal insertion sequence used for opaque, deletion-safe pagination. */
+  sequence?: number;
   targetStablePubkey: string;
   keyPackageReference: string;
   welcome: Welcome;
@@ -28,6 +32,8 @@ export interface ConsumedJoinRequestWithGroupRef extends ConsumedJoinRequestRef 
 }
 
 export interface JoinRequestRecord {
+  /** Internal insertion sequence used for opaque, deletion-safe pagination. */
+  sequence?: number;
   groupId: string;
   requesterStablePubkey: string;
   keyPackageRef: string;
@@ -76,6 +82,13 @@ export interface PostGroupMessageInput {
 export interface FetchGroupMessagesInput {
   groupId: string;
   afterCursor?: number;
+  /** Maximum rows to read. Omit for the legacy unbounded fetch. */
+  limit?: number;
+}
+
+export interface IterateGroupMessagesInput extends FetchGroupMessagesInput {
+  /** Exclusive upper cursor for a bounded catch-up snapshot. */
+  beforeCursor?: number;
 }
 
 export type SubscribeGroupMessagesInput = FetchGroupMessagesInput;
@@ -87,6 +100,6 @@ export interface FetchManyGroupMessagesInput {
 export type SubscribeManyGroupMessagesInput = FetchManyGroupMessagesInput;
 
 export interface FetchManyPendingJoinRequestsInput {
-  groups: { groupId: string }[];
+  groups: { groupId: string; afterSequence?: number }[];
   consumed?: ConsumedJoinRequestWithGroupRef[];
 }

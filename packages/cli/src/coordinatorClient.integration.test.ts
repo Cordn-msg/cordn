@@ -118,6 +118,12 @@ describe("CvmMlsDeliveryServiceClient integration flow", () => {
         ),
       });
 
+      const listed = await aliceClient.ListAvailableKeyPackages({ limit: 1 });
+      expect(listed.keyPackages.map((entry) => entry.kp_ref).sort()).toEqual(
+        [scenario.bobKeyPackageRef, scenario.carolKeyPackageRef].sort(),
+      );
+      expect(listed.next).toBeUndefined();
+
       const consumedBob = await aliceClient.ConsumeKeyPackage({
         id: bob.actor.stablePubkey,
       });

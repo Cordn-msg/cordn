@@ -10,6 +10,7 @@ export type {
   FetchGroupMessagesInput,
   GroupMessageRecord,
   GroupRoutingRecord,
+  JoinRequestRecord,
   PostGroupMessageInput,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,

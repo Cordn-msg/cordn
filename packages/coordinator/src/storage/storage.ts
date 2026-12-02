@@ -5,6 +5,7 @@ import type {
   FetchManyGroupMessagesInput,
   FetchManyPendingJoinRequestsInput,
   FetchGroupMessagesInput,
+  IterateGroupMessagesInput,
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
@@ -62,6 +63,11 @@ export interface CoordinatorStorage {
   ): PublishedKeyPackageRecord;
   listKeyPackagesForIdentity(stablePubkey: string): PublishedKeyPackageRecord[];
   listAllKeyPackages(): PublishedKeyPackageRecord[];
+  iterateAllKeyPackages(
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<PublishedKeyPackageRecord>;
+  getLastKeyPackageSequence(): number;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   removeKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   consumeKeyPackage(identifier: string): PublishedKeyPackageRecord | null;
@@ -78,6 +84,16 @@ export interface CoordinatorStorage {
     targetStablePubkey: string,
     consumed?: ConsumedWelcomeRef[],
   ): WelcomeQueueRecord[];
+  consumePendingWelcomes(
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ): void;
+  iteratePendingWelcomes(
+    targetStablePubkey: string,
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<WelcomeQueueRecord>;
+  getLastWelcomeSequence(targetStablePubkey: string): number;
   /**
    * Delete welcomes older than the max-age ceiling.
    *
@@ -99,6 +115,16 @@ export interface CoordinatorStorage {
     groupId: string,
     consumed?: ConsumedJoinRequestRef[],
   ): JoinRequestRecord[];
+  consumePendingJoinRequests(
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ): void;
+  iteratePendingJoinRequests(
+    groupId: string,
+    afterSequence?: number,
+    beforeSequence?: number,
+  ): Iterable<JoinRequestRecord>;
+  getLastJoinRequestSequence(groupId: string): number;
   /**
    * Fetch all pending join requests for multiple groups.
    *
@@ -121,9 +147,13 @@ export interface CoordinatorStorage {
   appendGroupMessage(params: AppendGroupMessageParams): GroupMessageRecord;
   /**
    * Fetch messages for one group only. If `afterCursor` is provided, it is a
-   * cursor previously returned for that same group.
+   * cursor previously returned for that same group. `limit` bounds the read;
+   * omitting it preserves the legacy unbounded behavior.
    */
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[];
+  iterateGroupMessages(
+    input: IterateGroupMessagesInput,
+  ): Iterable<GroupMessageRecord>;
   /**
    * Fetch messages for multiple groups while preserving independent per-group
    * cursor semantics. Results must be ordered by input group order, then cursor
