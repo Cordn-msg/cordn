@@ -1087,6 +1087,48 @@ describe("Coordinator group message flow", () => {
     subscription.unsubscribe();
   });
 
+  test("aborts a stalled live subscriber and unregisters it", async () => {
+    const coordinator = new Coordinator({
+      cleanupIntervalMs: 0,
+      maxBufferedLiveBytes: 1_024,
+    });
+    const subscription = coordinator.subscribeGroupMessages({
+      groupId: "group-stalled",
+      afterCursor: 0,
+    });
+    const iterator = subscription.messages[Symbol.asyncIterator]();
+
+    // Let the empty backlog finish so these are live records, not replay.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    for (let index = 0; index < 100; index += 1) {
+      coordinator.postGroupMessage({
+        groupId: "group-stalled",
+        opaqueMessage: new Uint8Array(512),
+      });
+    }
+
+    let failure: Error | undefined;
+    for (let read = 0; read < 200 && !failure; read += 1) {
+      try {
+        const result = await iterator.next();
+        if (result.done) break;
+      } catch (error) {
+        failure = error as Error;
+      }
+    }
+
+    expect(failure?.message).toContain("fell too far behind");
+    expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+
+    // A dead stream must not keep buffering: nothing is left to grow.
+    coordinator.postGroupMessage({
+      groupId: "group-stalled",
+      opaqueMessage: new Uint8Array(512),
+    });
+    expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+  });
+
   test("multi-group subscription deduplicates repeated group registrations during cleanup", async () => {
     const coordinator = new Coordinator();
 

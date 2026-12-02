@@ -53,9 +53,17 @@ export interface CoordinatorOptions {
  *  so a long catch-up is streamed instead of materialized. */
 const REPLAY_HIGH_WATER_MARK = 256;
 
+/** Aborts a stream whose consumer stopped reading; it must reconnect from
+ *  its last cursor rather than grow the server's memory. */
+const TOO_FAR_BEHIND = () =>
+  new Error(
+    "Subscription fell too far behind; reconnect from your last cursor",
+  );
+
 class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
   private readonly values: GroupMessageRecord[] = [];
   private nextValueIndex = 0;
+  private unreadBytes = 0;
   private readonly waiters: Array<{
     resolve: (result: IteratorResult<GroupMessageRecord>) => void;
     reject: (error: unknown) => void;
@@ -63,6 +71,17 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
   private readonly spaceWaiters: Array<() => void> = [];
   private closed = false;
   private aborted: unknown = null;
+  private readonly maxUnreadBytes: number;
+  private readonly onAbort: () => void;
+
+  constructor(
+    maxUnreadBytes: number,
+    /** Runs on abort so the owner drops the subscriber and its buffers. */
+    onAbort: () => void,
+  ) {
+    this.maxUnreadBytes = maxUnreadBytes;
+    this.onAbort = onAbort;
+  }
 
   push(value: GroupMessageRecord): void {
     if (this.closed || this.aborted) {
@@ -76,6 +95,10 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     }
 
     this.values.push(value);
+    this.unreadBytes += value.opaqueMessage.byteLength;
+    if (this.unreadBytes > this.maxUnreadBytes) {
+      this.abort(TOO_FAR_BEHIND());
+    }
   }
 
   close(): void {
@@ -98,6 +121,7 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     }
 
     this.aborted = error;
+    this.onAbort();
     for (const waiter of this.waiters.splice(0)) {
       waiter.reject(error);
     }
@@ -125,6 +149,7 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
         if (this.nextValueIndex < this.values.length) {
           const value = this.values[this.nextValueIndex]!;
           this.nextValueIndex += 1;
+          this.unreadBytes -= value.opaqueMessage.byteLength;
 
           if (
             this.nextValueIndex > 1024 &&
@@ -444,7 +469,6 @@ export class Coordinator {
   subscribeManyGroupMessages(
     input: SubscribeManyGroupMessagesInput,
   ): GroupMessageSubscription {
-    const queue = new AsyncMessageQueue();
     const cursorsByGroup = new Map<string, number>();
     for (const group of input.groups) {
       cursorsByGroup.set(group.groupId, group.afterCursor ?? 0);
@@ -455,6 +479,18 @@ export class Coordinator {
     let stopped = false;
     let liveBytes = 0;
     const liveBuffer: GroupMessageRecord[] = [];
+
+    // An aborted stream is dead even if nobody is reading it, so unregister
+    // here: otherwise live posts keep filling a queue no consumer will drain.
+    const queue = new AsyncMessageQueue(this.maxBufferedLiveBytes, () => {
+      stopped = true;
+      liveBuffer.length = 0;
+      liveBytes = 0;
+      queue.close();
+      for (const groupId of groupIds) {
+        this.removeGroupSubscriber(groupId, subscriber);
+      }
+    });
 
     const emitIfNew = (record: GroupMessageRecord): void => {
       const lastEmittedCursor = cursorsByGroup.get(record.groupId) ?? 0;
@@ -480,13 +516,7 @@ export class Coordinator {
         liveBuffer.push(record);
         liveBytes += record.opaqueMessage.byteLength;
         if (liveBytes > this.maxBufferedLiveBytes) {
-          // Falling behind during catch-up must not grow memory without bound.
-          // Failing the stream lets the client reconnect from its last cursor.
-          queue.abort(
-            new Error(
-              "Subscription fell too far behind during backlog replay; reconnect from your last cursor",
-            ),
-          );
+          queue.abort(TOO_FAR_BEHIND());
         }
       },
     };
@@ -514,10 +544,11 @@ export class Coordinator {
         }
 
         replayingBacklog = false;
-        for (const record of liveBuffer.splice(0)) {
+        const buffered = liveBuffer.splice(0);
+        liveBytes = 0;
+        for (const record of buffered) {
           emitIfNew(record);
         }
-        liveBytes = 0;
       } catch (error) {
         queue.abort(error);
       }

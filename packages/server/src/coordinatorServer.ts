@@ -105,9 +105,10 @@ export async function connectServer(
     ...instanceWithResolver,
     transport,
     close: async () => {
-      // Adapter close drains replay iterators before releasing storage.
-      await instanceWithResolver.adapter.close();
+      // Relay first so no new work arrives; the adapter then drains replay
+      // iterators before releasing storage.
       await transport.close().catch(() => undefined);
+      await instanceWithResolver.adapter.close();
     },
   };
 }

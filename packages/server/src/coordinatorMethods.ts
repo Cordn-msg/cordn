@@ -394,10 +394,11 @@ export class CoordinatorAdapter {
     this.logger = logger;
   }
 
-  close(): void {
+  async close(): Promise<void> {
     this.rateLimiter.close();
     this.inboundByteLimiter.close();
-    this.coordinator.close();
+    // Drains replay iterators before the storage backend goes away.
+    await this.coordinator.close();
   }
 
   /** Reject before decoding when one caller (or many) would exceed the
@@ -475,13 +476,15 @@ export class CoordinatorAdapter {
     const existingLastResortRecords = records.filter(
       (record) => record.isLastResort,
     );
-    const retainedLastResortRecords =
-      maxLastResortPerIdentity > 0
-        ? Math.min(
-            existingLastResortRecords.length,
-            maxLastResortPerIdentity - 1,
-          )
-        : 0;
+    // 0 means no last-resort limit, as it does for the total quota. They all
+    // still count toward that total, or the ceiling would silently not hold.
+    const lastResortUnlimited = maxLastResortPerIdentity <= 0;
+    const retainedLastResortRecords = lastResortUnlimited
+      ? existingLastResortRecords.length
+      : Math.min(
+          existingLastResortRecords.length,
+          maxLastResortPerIdentity - 1,
+        );
     const nonLastResortCount =
       records.length - existingLastResortRecords.length;
 
@@ -496,10 +499,9 @@ export class CoordinatorAdapter {
       throw new Error("Key package quota exceeded");
     }
 
-    const excess =
-      maxLastResortPerIdentity > 0
-        ? existingLastResortRecords.length - maxLastResortPerIdentity + 1
-        : 0;
+    const excess = lastResortUnlimited
+      ? 0
+      : existingLastResortRecords.length - maxLastResortPerIdentity + 1;
 
     return excess > 0
       ? existingLastResortRecords
@@ -553,19 +555,20 @@ export class CoordinatorAdapter {
       throw new Error(`Key package ref already published: ${input.kp_ref}`);
     }
 
-    for (const keyPackageRef of this.planKeyPackageEviction(
-      stablePubkey,
-      keyPackage,
-    )) {
-      this.coordinator.removeKeyPackage(keyPackageRef);
-    }
+    const evictions = this.planKeyPackageEviction(stablePubkey, keyPackage);
 
+    // Insert first: any storage failure must leave the packages it replaces
+    // intact, and a rejected publish must never destroy a last-resort key.
     const record = this.coordinator.publishKeyPackage({
       stablePubkey,
       keyPackageRef: input.kp_ref,
       keyPackage,
       publicationEvent,
     });
+
+    for (const keyPackageRef of evictions) {
+      this.coordinator.removeKeyPackage(keyPackageRef);
+    }
 
     this.recordOperation("publishKeyPackage");
 

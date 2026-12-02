@@ -1838,6 +1838,95 @@ describe("CoordinatorAdapter", () => {
     expect(coordinator.getKeyPackage("last-resort-ref")).not.toBeNull();
   });
 
+  test("a failed insert keeps the last-resort package it was replacing", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-storage-failure");
+    const oldLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const newLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+    );
+    const submit = async (kp_ref: string, member: typeof oldLastResort) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+
+    await submit("surviving-last-resort", oldLastResort);
+
+    const publish = coordinator.publishKeyPackage.bind(coordinator);
+    coordinator.publishKeyPackage = () => {
+      throw new Error("simulated storage failure");
+    };
+
+    await expect(submit("replacement", newLastResort)).rejects.toThrow(
+      "simulated storage failure",
+    );
+    expect(coordinator.getKeyPackage("surviving-last-resort")).not.toBeNull();
+
+    coordinator.publishKeyPackage = publish;
+  });
+
+  test("counts retained last-resort packages against the total quota", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-unlimited-last-resort");
+    const regular = await createMemberArtifacts(actor);
+    const lastResort = await createMemberArtifacts(actor, { lastResort: true });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+      {
+        rateLimit: {
+          enabled: false,
+          refillPerMinute: 0,
+          burst: 0,
+          idleTtlMs: 0,
+        },
+        keyPackageQuota: { maxPerIdentity: 2, maxLastResortPerIdentity: 0 },
+        logRejections: false,
+      },
+    );
+    const submit = async (kp_ref: string, member: typeof regular) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+
+    await submit("regular-ref", regular);
+    await submit("last-resort-ref", lastResort);
+
+    // A zero last-resort limit must not exempt those packages from the total.
+    await expect(submit("one-too-many", lastResort)).rejects.toThrow(
+      "Key package quota exceeded",
+    );
+    expect(
+      coordinator.listKeyPackagesForIdentity(actor.stablePubkey),
+    ).toHaveLength(2);
+  });
+
   test("replaces the previous last-resort key package for the same identity", async () => {
     const coordinator = new Coordinator();
     const actor = createActor("alice-last-resort");

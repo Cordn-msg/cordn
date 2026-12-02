@@ -77,10 +77,6 @@ export class TokenBucketRateLimiter {
 
     const bucket = this.buckets.get(key);
     if (!bucket) {
-      if (this.burst < cost) {
-        return false;
-      }
-
       this.buckets.set(key, {
         tokens: this.burst - cost,
         lastRefillAt: now,
