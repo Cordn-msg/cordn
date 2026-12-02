@@ -7,6 +7,7 @@ import type {
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
+  ListAllKeyPackagesOptions,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -60,7 +61,9 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     return this.keyPackagesByIdentity.get(stablePubkey) ?? [];
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
+  listAllKeyPackages(
+    options?: ListAllKeyPackagesOptions,
+  ): PublishedKeyPackageRecord[] {
     const records: PublishedKeyPackageRecord[] = [];
 
     for (const keyPackages of this.keyPackagesByIdentity.values()) {
@@ -69,7 +72,22 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
       }
     }
 
-    return records;
+    if (!options) return records;
+
+    return records
+      .filter(
+        (record) =>
+          options.afterRef === undefined ||
+          record.keyPackageRef > options.afterRef,
+      )
+      .sort((a, b) =>
+        a.keyPackageRef < b.keyPackageRef
+          ? -1
+          : a.keyPackageRef > b.keyPackageRef
+            ? 1
+            : 0,
+      )
+      .slice(0, options.limit);
   }
 
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {
@@ -281,13 +299,13 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
 
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[] {
     const messages = this.groups.get(input.groupId)?.messages ?? [];
-    const afterCursor = input.afterCursor;
-
-    if (afterCursor === undefined) {
-      return messages;
-    }
-
-    return messages.filter((record) => record.cursor > afterCursor);
+    const remaining =
+      input.afterCursor === undefined
+        ? messages
+        : messages.filter((record) => record.cursor > input.afterCursor!);
+    return input.limit === undefined
+      ? remaining
+      : remaining.slice(0, input.limit);
   }
 
   fetchManyGroupMessages(

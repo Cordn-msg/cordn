@@ -64,7 +64,7 @@ describe("coordinator transport encryption", () => {
       transportEncryption,
     });
     cleanups.push(() => client.disconnect());
-    return { relayHub, serverPubkey, client };
+    return { relayHub, serverPubkey, server, client };
   }
 
   const clientKinds = (relayHub: MockRelayHub, serverPubkey: string) =>
@@ -93,6 +93,46 @@ describe("coordinator transport encryption", () => {
     );
     expect(stored.messages).toHaveLength(1);
     expect(stored.messages[0]?.cursor).toBe(posted.cursor);
+  });
+
+  test("transparently follows bounded group-message pages", async () => {
+    const { client } = await setup();
+    for (let index = 0; index < 5; index += 1) {
+      await client.PostGroupMessage({
+        gid: "paged",
+        msg_64: encodeBase64(Uint8Array.from([index + 1])),
+      });
+    }
+
+    const stored = await client.FetchManyGroupMessages({
+      groups: [{ gid: "paged" }],
+      limit: 2,
+    });
+    expect(stored.messages.map((message) => message.cursor)).toEqual([
+      1, 2, 3, 4, 5,
+    ]);
+    expect(stored.next).toBeUndefined();
+  });
+
+  test("accepts a legacy full response without a continuation", async () => {
+    const { server, client } = await setup();
+    for (let index = 0; index < 3; index += 1) {
+      await client.PostGroupMessage({
+        gid: "legacy-page",
+        msg_64: encodeBase64(Uint8Array.from([index + 1])),
+      });
+    }
+    const fetchPage = server.adapter.fetchManyGroupMessages.bind(
+      server.adapter,
+    );
+    server.adapter.fetchManyGroupMessages = (input) =>
+      fetchPage({ groups: input.groups });
+
+    const stored = await client.FetchManyGroupMessages({
+      groups: [{ gid: "legacy-page" }],
+      limit: 1,
+    });
+    expect(stored.messages.map((message) => message.cursor)).toEqual([1, 2, 3]);
   });
 
   test("with transport encryption required, requests are gift-wrapped and stored once", async () => {

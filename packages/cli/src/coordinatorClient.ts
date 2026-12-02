@@ -121,6 +121,7 @@ function transportEncryptionOptions(
 
 const OPEN_STREAM_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 const OPEN_STREAM_MAX_BUFFERED_CHUNKS = 256;
+const DEFAULT_COORDINATOR_PAGE_LIMIT = 500;
 
 function parseWireGroupMessage(value: string): GroupMessage {
   return groupMessageSchema.parse(JSON.parse(value));
@@ -349,12 +350,31 @@ export class cordnClient implements coordinatorClient {
   async ListAvailableKeyPackages(
     args: ListAvailableKeyPackagesInput = {},
   ): Promise<ListAvailableKeyPackagesOutput> {
-    return this.call(
-      "ephemeral",
-      COORDINATOR_METHODS.listAvailableKeyPackages,
-      args,
-      listAvailableKeyPackagesOutputSchema,
-    );
+    const keyPackages: ListAvailableKeyPackagesOutput["keyPackages"] = [];
+    const seen = new Set<string>();
+    let pageInput: ListAvailableKeyPackagesInput = {
+      ...args,
+      limit: args.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT,
+    };
+
+    while (true) {
+      const requestKey = JSON.stringify(pageInput);
+      if (seen.has(requestKey)) {
+        throw new Error(
+          "Coordinator returned a repeating kp_list continuation",
+        );
+      }
+      seen.add(requestKey);
+      const result = await this.call(
+        "ephemeral",
+        COORDINATOR_METHODS.listAvailableKeyPackages,
+        pageInput,
+        listAvailableKeyPackagesOutputSchema,
+      );
+      keyPackages.push(...result.keyPackages);
+      if (!result.next) return { keyPackages };
+      pageInput = result.next;
+    }
   }
 
   async FetchPendingWelcomes(
@@ -413,12 +433,31 @@ export class cordnClient implements coordinatorClient {
   async FetchManyGroupMessages(
     input: FetchManyGroupMessagesInput,
   ): Promise<FetchManyGroupMessagesOutput> {
-    return this.call(
-      "ephemeral",
-      COORDINATOR_METHODS.fetchManyGroupMessages,
-      input,
-      fetchManyGroupMessagesOutputSchema,
-    );
+    const messages: FetchManyGroupMessagesOutput["messages"] = [];
+    const seen = new Set<string>();
+    let pageInput: FetchManyGroupMessagesInput = {
+      ...input,
+      limit: input.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT,
+    };
+
+    while (true) {
+      const requestKey = JSON.stringify(pageInput);
+      if (seen.has(requestKey)) {
+        throw new Error(
+          "Coordinator returned a repeating msg_fetch_many continuation",
+        );
+      }
+      seen.add(requestKey);
+      const result = await this.call(
+        "ephemeral",
+        COORDINATOR_METHODS.fetchManyGroupMessages,
+        pageInput,
+        fetchManyGroupMessagesOutputSchema,
+      );
+      messages.push(...result.messages);
+      if (!result.next) return { messages };
+      pageInput = result.next;
+    }
   }
 
   async SubscribeManyGroupMessages(

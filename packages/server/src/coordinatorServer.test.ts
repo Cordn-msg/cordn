@@ -224,6 +224,22 @@ describe("CoordinatorAdapter", () => {
       listed.structuredContent.keyPackages.map((entry) => entry.pk),
     ).toEqual([alice.actor.stablePubkey, bob.actor.stablePubkey]);
 
+    const firstPage = adapter.listAvailableKeyPackages({ limit: 1 });
+    expect(firstPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
+      "kp-ref-alice",
+    );
+    expect(firstPage.structuredContent.next).toEqual({
+      cursor: "kp-ref-alice",
+      limit: 1,
+    });
+    const secondPage = adapter.listAvailableKeyPackages({
+      ...firstPage.structuredContent.next,
+    });
+    expect(secondPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
+      "kp-ref-bob",
+    );
+    expect(secondPage.structuredContent.next).toBeUndefined();
+
     const consumed = adapter.consumeKeyPackage({
       id: alice.actor.stablePubkey,
     });
@@ -424,6 +440,92 @@ describe("CoordinatorAdapter", () => {
       gid: "encrypted-topic",
       msg_64: encodeBase64(encryptedOpaque),
     });
+  });
+
+  test("paginates multi-group fetches without mixing group cursors", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (const [gid, count] of [
+      ["alpha", 3],
+      ["beta", 2],
+    ] as const) {
+      for (let index = 0; index < count; index += 1) {
+        adapter.postGroupMessage({
+          gid,
+          msg_64: encodeBase64(Uint8Array.from([index + 1])),
+        });
+      }
+    }
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "alpha" }, { gid: "beta" }, { gid: "empty" }],
+      limit: 2,
+    });
+    expect(
+      first.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([
+      ["alpha", 1],
+      ["alpha", 2],
+    ]);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([
+      ["alpha", 3],
+      ["beta", 1],
+    ]);
+
+    const third = adapter.fetchManyGroupMessages({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([["beta", 2]]);
+    expect(third.structuredContent.next).toBeUndefined();
+
+    const legacy = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "alpha" }, { gid: "beta" }, { gid: "empty" }],
+    });
+    expect(legacy.structuredContent.messages).toHaveLength(5);
+    expect(legacy.structuredContent.next).toBeUndefined();
+  });
+
+  test("returns an individually oversized record alone and still advances", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    adapter.postGroupMessage({
+      gid: "large-page",
+      msg_64: encodeBase64(new Uint8Array(300 * 1024)),
+    });
+    adapter.postGroupMessage({
+      gid: "large-page",
+      msg_64: encodeBase64(Uint8Array.from([2])),
+    });
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "large-page" }],
+      limit: 10,
+    });
+    expect(first.structuredContent.messages).toHaveLength(1);
+    expect(first.structuredContent.next?.groups[0]?.after).toBe(1);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(second.structuredContent.messages[0]?.cursor).toBe(2);
+    expect(second.structuredContent.next).toBeUndefined();
   });
 
   test("round-trips welcome after cursor hint through store/fetch contract", async () => {
@@ -891,6 +993,43 @@ describe("CoordinatorAdapter", () => {
       structuredContent: { subscribed: true },
     });
     expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+  });
+
+  test("writes one oversized record per open-stream write", async () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    coordinator.postGroupMessage({
+      groupId: "single-write",
+      opaqueMessage: new Uint8Array(300 * 1024),
+    });
+    const writes: string[] = [];
+    const stream = {
+      isActive: true,
+      signal: new AbortController().signal,
+      async start() {},
+      async write(data: string) {
+        writes.push(data);
+        await stream.abort();
+      },
+      async close() {
+        this.isActive = false;
+      },
+      async abort() {
+        this.isActive = false;
+      },
+    };
+
+    await adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "single-write" }] },
+      { _meta: { stream } } as never,
+    );
+
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.endsWith("\n")).toBe(true);
+    expect(JSON.parse(writes[0] ?? "{}")).toMatchObject({
+      gid: "single-write",
+      cursor: 1,
+    });
   });
 
   test("multi-group subscription subscribes before backlog fetch to preserve setup-race messages", async () => {

@@ -5,6 +5,7 @@ import type {
   FetchManyGroupMessagesInput,
   FetchManyPendingJoinRequestsInput,
   FetchGroupMessagesInput,
+  ListAllKeyPackagesOptions,
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
@@ -61,7 +62,9 @@ export interface CoordinatorStorage {
     record: PublishedKeyPackageRecord,
   ): PublishedKeyPackageRecord;
   listKeyPackagesForIdentity(stablePubkey: string): PublishedKeyPackageRecord[];
-  listAllKeyPackages(): PublishedKeyPackageRecord[];
+  listAllKeyPackages(
+    options?: ListAllKeyPackagesOptions,
+  ): PublishedKeyPackageRecord[];
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   removeKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   consumeKeyPackage(identifier: string): PublishedKeyPackageRecord | null;
@@ -121,7 +124,8 @@ export interface CoordinatorStorage {
   appendGroupMessage(params: AppendGroupMessageParams): GroupMessageRecord;
   /**
    * Fetch messages for one group only. If `afterCursor` is provided, it is a
-   * cursor previously returned for that same group.
+   * cursor previously returned for that same group. `limit` bounds the read;
+   * omitting it preserves the legacy unbounded behavior.
    */
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[];
   /**

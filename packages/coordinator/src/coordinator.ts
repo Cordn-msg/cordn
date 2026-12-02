@@ -10,6 +10,7 @@ import type {
   PostGroupMessageInput,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,
+  ListAllKeyPackagesOptions,
   StoreJoinRequestInput,
   SubscribeGroupMessagesInput,
   SubscribeManyGroupMessagesInput,
@@ -194,8 +195,10 @@ export class Coordinator {
     return this.storage.listKeyPackagesForIdentity(stablePubkey);
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    return this.storage.listAllKeyPackages();
+  listAllKeyPackages(
+    options?: ListAllKeyPackagesOptions,
+  ): PublishedKeyPackageRecord[] {
+    return this.storage.listAllKeyPackages(options);
   }
 
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {

@@ -199,8 +199,12 @@ function mapGroupMessage(
 // ponytail: WeakMap so entries GC with the record once queues drain; bounded by
 // in-flight messages, not message history.
 const wireMessageByRecord = new WeakMap<GroupMessageRecord, string>();
-const OPEN_STREAM_RECORD_THRESHOLD_CHARS = 120_000;
-const OPEN_STREAM_FRAGMENT_CHARS = 8_000;
+const COORDINATOR_PAGE_MAX_BYTES = 256 * 1024;
+const textEncoder = new TextEncoder();
+
+function jsonBytes(value: unknown): number {
+  return textEncoder.encode(JSON.stringify(value)).byteLength + 1;
+}
 
 function encodeWireMessage(record: GroupMessageRecord): string {
   const cached = wireMessageByRecord.get(record);
@@ -419,15 +423,50 @@ export class CoordinatorAdapter {
   }
 
   listAvailableKeyPackages(
-    _input: z.infer<typeof listAvailableKeyPackagesInputSchema>,
+    input: z.infer<typeof listAvailableKeyPackagesInputSchema>,
   ) {
     // no extra available here; enforced in registration wrapper
-    const records = this.coordinator.listAllKeyPackages();
+    if (input.limit === undefined) {
+      return {
+        content: [],
+        structuredContent: {
+          keyPackages: this.coordinator
+            .listAllKeyPackages()
+            .map(mapAvailableKeyPackage),
+        },
+      };
+    }
+
+    const records = this.coordinator.listAllKeyPackages({
+      afterRef: input.cursor,
+      limit: input.limit + 1,
+    });
+    const keyPackages: ReturnType<typeof mapAvailableKeyPackage>[] = [];
+    let bytes = 0;
+    let cursor = input.cursor;
+    let hasMore = false;
+
+    for (const record of records) {
+      if (keyPackages.length >= input.limit) {
+        hasMore = true;
+        break;
+      }
+      const keyPackage = mapAvailableKeyPackage(record);
+      const size = jsonBytes(keyPackage);
+      if (keyPackages.length > 0 && bytes + size > COORDINATOR_PAGE_MAX_BYTES) {
+        hasMore = true;
+        break;
+      }
+      keyPackages.push(keyPackage);
+      bytes += size;
+      cursor = record.keyPackageRef;
+    }
 
     return {
       content: [],
       structuredContent: {
-        keyPackages: records.map(mapAvailableKeyPackage),
+        keyPackages,
+        ...(hasMore && cursor ? { next: { cursor, limit: input.limit } } : {}),
       },
     };
   }
@@ -589,19 +628,74 @@ export class CoordinatorAdapter {
   fetchManyGroupMessages(
     input: z.infer<typeof fetchManyGroupMessagesInputSchema>,
   ) {
-    const records = this.coordinator.fetchManyGroupMessages({
-      groups: input.groups.map((group) => ({
+    if (input.limit === undefined) {
+      const records = this.coordinator.fetchManyGroupMessages({
+        groups: input.groups.map((group) => ({
+          groupId: group.gid,
+          afterCursor: group.after,
+        })),
+      });
+
+      this.recordOperation("fetchManyGroupMessages");
+      return {
+        content: [],
+        structuredContent: { messages: records.map(mapGroupMessage) },
+      };
+    }
+
+    const messages: ReturnType<typeof mapGroupMessage>[] = [];
+    const nextGroups: z.infer<
+      typeof fetchManyGroupMessagesInputSchema
+    >["groups"] = [];
+    let bytes = 0;
+    let stopped = false;
+
+    for (const group of input.groups) {
+      if (stopped || messages.length >= input.limit) {
+        stopped = true;
+        nextGroups.push(group);
+        continue;
+      }
+
+      const remaining = input.limit - messages.length;
+      const records = this.coordinator.fetchGroupMessages({
         groupId: group.gid,
         afterCursor: group.after,
-      })),
-    });
+        limit: remaining + 1,
+      });
+      let after = group.after;
+      let hasMore = false;
+
+      for (const record of records) {
+        if (messages.length >= input.limit) {
+          hasMore = true;
+          break;
+        }
+        const message = mapGroupMessage(record);
+        const size = jsonBytes(message);
+        if (messages.length > 0 && bytes + size > COORDINATOR_PAGE_MAX_BYTES) {
+          hasMore = true;
+          break;
+        }
+        messages.push(message);
+        bytes += size;
+        after = record.cursor;
+      }
+
+      if (hasMore) {
+        stopped = true;
+        nextGroups.push({ ...group, after });
+      }
+    }
 
     this.recordOperation("fetchManyGroupMessages");
-
     return {
       content: [],
       structuredContent: {
-        messages: records.map(mapGroupMessage),
+        messages,
+        ...(nextGroups.length > 0
+          ? { next: { groups: nextGroups, limit: input.limit } }
+          : {}),
       },
     };
   }
@@ -696,22 +790,8 @@ export class CoordinatorAdapter {
           break;
         }
 
-        const wireMessage = `${encodeWireMessage(record)}\n`;
-        if (wireMessage.length <= OPEN_STREAM_RECORD_THRESHOLD_CHARS) {
-          await stream.write(wireMessage);
-        } else {
-          // Conservative for UTF-8/JSON escaping and NIP-44 on older SDKs;
-          // newer SDKs additionally size each final published event.
-          for (
-            let offset = 0;
-            offset < wireMessage.length;
-            offset += OPEN_STREAM_FRAGMENT_CHARS
-          ) {
-            await stream.write(
-              wireMessage.slice(offset, offset + OPEN_STREAM_FRAGMENT_CHARS),
-            );
-          }
-        }
+        // Cordn frames records; the SDK sizes and fragments transport events.
+        await stream.write(`${encodeWireMessage(record)}\n`);
       }
 
       cleanupSubscriptions("complete");
@@ -776,7 +856,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.listAvailableKeyPackages,
     {
       description:
-        "List currently available published MLS key packages discoverable on the coordinator.",
+        "List available MLS key packages. Pass limit for a bounded page and follow next until absent; omitting limit returns the legacy complete list.",
       inputSchema: listAvailableKeyPackagesInputSchema,
       outputSchema: listAvailableKeyPackagesOutputSchema,
     },
@@ -889,7 +969,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.fetchManyGroupMessages,
     {
       description:
-        "Fetch queued MLS opaque group messages for multiple groups with independent optional cursors.",
+        "Fetch queued MLS group messages with independent cursors. Pass limit for a bounded multi-group page and follow next until absent; omitting limit returns the legacy complete result.",
       inputSchema: fetchManyGroupMessagesInputSchema,
       outputSchema: fetchManyGroupMessagesOutputSchema,
     },
@@ -906,7 +986,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.subscribeManyGroupMessages,
     {
       description:
-        "Replay and stream MLS opaque group messages for multiple groups with independent optional cursors.",
+        "Replay and stream newline-delimited MLS group-message records with independent cursors; CEP-41 chunks may split or coalesce records.",
       inputSchema: subscribeManyGroupMessagesInputSchema,
       outputSchema: subscribeManyGroupMessagesOutputSchema,
     },

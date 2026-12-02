@@ -134,6 +134,19 @@ describe.each<StorageFixture>([
       coordinator.listAllKeyPackages().map((record) => record.keyPackageRef),
     ).toEqual([firstRecord.keyPackageRef, secondRecord.keyPackageRef]);
 
+    const sortedRefs = [
+      firstRecord.keyPackageRef,
+      secondRecord.keyPackageRef,
+    ].sort();
+    expect(coordinator.listAllKeyPackages({ limit: 1 })[0]?.keyPackageRef).toBe(
+      sortedRefs[0],
+    );
+    expect(
+      coordinator
+        .listAllKeyPackages({ afterRef: sortedRefs[0], limit: 2 })
+        .map((record) => record.keyPackageRef),
+    ).toEqual([sortedRefs[1]]);
+
     const consumedFirst = coordinator.consumeKeyPackage(stablePubkey);
     const consumedSecond = coordinator.consumeKeyPackage(secondKeyPackageRef);
     const consumedEmpty = coordinator.consumeKeyPackage(stablePubkey);
@@ -587,6 +600,20 @@ describe.each<StorageFixture>([
     expect(
       coordinator.fetchGroupMessages({ groupId: "group-local" }),
     ).toHaveLength(2);
+    expect(
+      coordinator
+        .fetchGroupMessages({ groupId: "group-local", limit: 1 })
+        .map((record) => record.cursor),
+    ).toEqual([firstMessage.cursor]);
+    expect(
+      coordinator
+        .fetchGroupMessages({
+          groupId: "group-local",
+          afterCursor: firstMessage.cursor,
+          limit: 1,
+        })
+        .map((record) => record.cursor),
+    ).toEqual([secondMessage.cursor]);
     expect(
       coordinator.fetchGroupMessages({
         groupId: "group-local",

@@ -26,6 +26,15 @@ export const COORDINATOR_METHODS = {
 
 export const emptyInputSchema = z.object({});
 
+export const MAX_COORDINATOR_PAGE_LIMIT = 500;
+export const MAX_COORDINATOR_GROUPS_PER_REQUEST = 100;
+
+const pageLimitSchema = z
+  .number()
+  .int()
+  .positive()
+  .max(MAX_COORDINATOR_PAGE_LIMIT);
+
 export const publishKeyPackageInputSchema = z.object({
   kp_ref: z.string().min(1),
   kp_64: z.string().min(1),
@@ -68,10 +77,19 @@ export const removeKeyPackagesOutputSchema = z.object({
   kp_refs: z.array(z.string()),
 });
 
-export const listAvailableKeyPackagesInputSchema = emptyInputSchema;
+export const listAvailableKeyPackagesInputSchema = z.object({
+  cursor: z.string().min(1).optional(),
+  limit: pageLimitSchema.optional(),
+});
 
 export const listAvailableKeyPackagesOutputSchema = z.object({
   keyPackages: z.array(availableKeyPackageSchema),
+  next: z
+    .object({
+      cursor: z.string().min(1),
+      limit: pageLimitSchema,
+    })
+    .optional(),
 });
 
 export const pendingWelcomeSchema = z.object({
@@ -135,7 +153,10 @@ export const fetchManyPendingJoinRequestsGroupInputSchema = z.object({
 });
 
 export const fetchManyPendingJoinRequestsInputSchema = z.object({
-  groups: z.array(fetchManyPendingJoinRequestsGroupInputSchema).min(1),
+  groups: z
+    .array(fetchManyPendingJoinRequestsGroupInputSchema)
+    .min(1)
+    .max(MAX_COORDINATOR_GROUPS_PER_REQUEST),
   consumed: z.array(consumedJoinRequestWithGroupRefSchema).optional(),
 });
 
@@ -175,14 +196,23 @@ export const fetchGroupMessagesOutputSchema = z.object({
 });
 
 export const fetchManyGroupMessagesInputSchema = z.object({
-  groups: z.array(fetchGroupMessagesInputSchema).min(1),
+  groups: z
+    .array(fetchGroupMessagesInputSchema)
+    .min(1)
+    .max(MAX_COORDINATOR_GROUPS_PER_REQUEST),
+  limit: pageLimitSchema.optional(),
 });
 
 export const fetchManyGroupMessagesOutputSchema =
-  fetchGroupMessagesOutputSchema;
+  fetchGroupMessagesOutputSchema.extend({
+    next: fetchManyGroupMessagesInputSchema.optional(),
+  });
 
 export const subscribeManyGroupMessagesInputSchema = z.object({
-  groups: z.array(fetchGroupMessagesInputSchema).min(1),
+  groups: z
+    .array(fetchGroupMessagesInputSchema)
+    .min(1)
+    .max(MAX_COORDINATOR_GROUPS_PER_REQUEST),
 });
 
 export const subscribeManyGroupMessagesOutputSchema = z.object({

@@ -15,6 +15,7 @@ import type {
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
+  ListAllKeyPackagesOptions,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -87,6 +88,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [],
     KeyPackageRow
   >;
+  private readonly listKeyPackagesPageStatement: Database.Statement<
+    [string, number],
+    KeyPackageRow
+  >;
   private readonly consumeKeyPackageByRefStatement: Database.Statement<
     [string],
     KeyPackageRow & { id: number }
@@ -155,6 +160,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
   >;
   private readonly fetchGroupMessagesAfterCursorStatement: Database.Statement<
     [string, number],
+    GroupMessageRow
+  >;
+  private readonly fetchGroupMessagesPageStatement: Database.Statement<
+    [string, number, number],
     GroupMessageRow
   >;
   private readonly fetchManyGroupMessagesStatements = new Map<
@@ -334,6 +343,16 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       FROM key_packages
       ORDER BY id ASC
     `);
+    this.listKeyPackagesPageStatement = this.database.prepare<
+      [string, number],
+      KeyPackageRow
+    >(`
+      SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
+      FROM key_packages
+      WHERE key_package_ref > ?
+      ORDER BY key_package_ref ASC
+      LIMIT ?
+    `);
     this.getKeyPackageByRefStatement = this.database.prepare<
       [string],
       KeyPackageRow
@@ -490,6 +509,17 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       FROM group_messages
       WHERE group_id = ? AND cursor > ?
       ORDER BY cursor ASC
+    `);
+
+    this.fetchGroupMessagesPageStatement = this.database.prepare<
+      [string, number, number],
+      GroupMessageRow
+    >(`
+      SELECT cursor, group_id, opaque_message, created_at
+      FROM group_messages
+      WHERE group_id = ? AND cursor > ?
+      ORDER BY cursor ASC
+      LIMIT ?
     `);
 
     this.consumeKeyPackageByReferenceTransaction = this.database.transaction(
@@ -661,8 +691,15 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     return rows.map((row) => this.mapKeyPackageRow(row));
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    const rows = this.listAllKeyPackagesStatement.all();
+  listAllKeyPackages(
+    options?: ListAllKeyPackagesOptions,
+  ): PublishedKeyPackageRecord[] {
+    const rows = options
+      ? this.listKeyPackagesPageStatement.all(
+          options.afterRef ?? "",
+          options.limit,
+        )
+      : this.listAllKeyPackagesStatement.all();
     return rows.map((row) => this.mapKeyPackageRow(row));
   }
 
@@ -759,12 +796,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
 
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[] {
     const rows =
-      input.afterCursor === undefined
-        ? this.fetchGroupMessagesStatement.all(input.groupId)
-        : this.fetchGroupMessagesAfterCursorStatement.all(
+      input.limit !== undefined
+        ? this.fetchGroupMessagesPageStatement.all(
             input.groupId,
-            input.afterCursor,
-          );
+            input.afterCursor ?? 0,
+            input.limit,
+          )
+        : input.afterCursor === undefined
+          ? this.fetchGroupMessagesStatement.all(input.groupId)
+          : this.fetchGroupMessagesAfterCursorStatement.all(
+              input.groupId,
+              input.afterCursor,
+            );
 
     return rows.map((row) => this.mapGroupMessageRow(row));
   }

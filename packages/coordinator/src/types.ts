@@ -76,6 +76,14 @@ export interface PostGroupMessageInput {
 export interface FetchGroupMessagesInput {
   groupId: string;
   afterCursor?: number;
+  /** Maximum rows to read. Omit for the legacy unbounded fetch. */
+  limit?: number;
+}
+
+export interface ListAllKeyPackagesOptions {
+  /** Return refs strictly after this opaque keyset cursor. */
+  afterRef?: string;
+  limit: number;
 }
 
 export type SubscribeGroupMessagesInput = FetchGroupMessagesInput;
