@@ -114,6 +114,28 @@ describe("coordinator transport encryption", () => {
     expect(stored.next).toBeUndefined();
   });
 
+  test("catches up 8,107 records across the default 500-record pages", async () => {
+    const { server, client } = await setup();
+    for (let cursor = 1; cursor <= 8_107; cursor += 1) {
+      server.coordinator.postGroupMessage({
+        groupId: "production-sized-backlog",
+        opaqueMessage: Uint8Array.from([cursor % 256]),
+      });
+    }
+
+    const stored = await client.FetchManyGroupMessages({
+      groups: [{ gid: "production-sized-backlog" }],
+    });
+
+    expect(stored.messages).toHaveLength(8_107);
+    expect(stored.messages[0]?.cursor).toBe(1);
+    expect(stored.messages.at(-1)?.cursor).toBe(8_107);
+    expect(
+      stored.messages.every((message, index) => message.cursor === index + 1),
+    ).toBe(true);
+    expect(stored.next).toBeUndefined();
+  });
+
   test("splits large welcome ack backlogs into bounded requests", async () => {
     const { server, client } = await setup();
     const consumedLengths: number[] = [];
@@ -134,6 +156,32 @@ describe("coordinator transport encryption", () => {
     expect(result.welcomes).toEqual([]);
     // Every ack was delivered, none exceeded the per-request bound.
     expect(consumedLengths).toEqual([500, 1]);
+  });
+
+  test("safely retries ack batches after a post-commit response failure", async () => {
+    const { server, client } = await setup();
+    const consumedLengths: number[] = [];
+    let calls = 0;
+    const fetchWelcomes = server.adapter.fetchPendingWelcomes.bind(
+      server.adapter,
+    );
+    server.adapter.fetchPendingWelcomes = (input, extra) => {
+      consumedLengths.push(input.consumed?.length ?? 0);
+      const result = fetchWelcomes(input, extra);
+      calls += 1;
+      if (calls === 2) throw new Error("injected response failure");
+      return result;
+    };
+    const consumed = Array.from({ length: 501 }, (_, index) => ({
+      kp_ref: `kp-ref-${index}`,
+      at: index + 1,
+    }));
+
+    await expect(client.FetchPendingWelcomes({ consumed })).rejects.toThrow();
+    await expect(
+      client.FetchPendingWelcomes({ consumed }),
+    ).resolves.toMatchObject({ welcomes: [] });
+    expect(consumedLengths).toEqual([500, 1, 500, 1]);
   });
 
   test("splits large join-request ack backlogs and follows group pages", async () => {

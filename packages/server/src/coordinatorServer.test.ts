@@ -519,6 +519,34 @@ describe("CoordinatorAdapter", () => {
     expect(legacy.structuredContent.next).toBeUndefined();
   });
 
+  test("separates an exact 500-record page from record 501", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (let cursor = 1; cursor <= 501; cursor += 1) {
+      coordinator.postGroupMessage({
+        groupId: "page-boundary",
+        opaqueMessage: Uint8Array.from([1]),
+      });
+    }
+
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "page-boundary" }],
+      limit: 500,
+    });
+    expect(first.structuredContent.messages).toHaveLength(500);
+    expect(first.structuredContent.next?.groups).toEqual([
+      { gid: "page-boundary", after: 500, before: 502 },
+    ]);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([501]);
+    expect(second.structuredContent.next).toBeUndefined();
+  });
+
   test("returns an individually oversized record alone and still advances", () => {
     const coordinator = new Coordinator();
     const adapter = new CoordinatorAdapter(coordinator);

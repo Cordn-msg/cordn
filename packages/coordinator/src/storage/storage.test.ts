@@ -50,7 +50,7 @@ function asSqliteInternals(storage: SqliteCoordinatorStorage): {
   database: {
     pragma: (sql: string, options?: { simple: boolean }) => unknown;
     prepare: (sql: string) => {
-      all: () => Array<{ name: string }>;
+      all: (...params: unknown[]) => Array<{ name?: string; detail?: string }>;
     };
   };
 } {
@@ -58,7 +58,9 @@ function asSqliteInternals(storage: SqliteCoordinatorStorage): {
     database: {
       pragma: (sql: string, options?: { simple: boolean }) => unknown;
       prepare: (sql: string) => {
-        all: () => Array<{ name: string }>;
+        all: (
+          ...params: unknown[]
+        ) => Array<{ name?: string; detail?: string }>;
       };
     };
   };
@@ -94,6 +96,17 @@ describe.each<StorageFixture>([
     expect(indexes.map((index) => index.name)).toContain(
       "idx_key_packages_identity_last_resort_order",
     );
+
+    const welcomeDeletePlan = internals.database
+      .prepare(
+        "EXPLAIN QUERY PLAN DELETE FROM welcomes WHERE target_stable_pubkey = ? AND key_package_reference = ? AND created_at = ?",
+      )
+      .all("target", "ref", 1);
+    expect(
+      welcomeDeletePlan.some((row) =>
+        row.detail?.includes("idx_welcomes_consumed_ref"),
+      ),
+    ).toBe(true);
   });
   test("publishes, lists, consumes, in FIFO order", async () => {
     const storage = createStorage();
