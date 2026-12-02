@@ -92,8 +92,9 @@ Group existence is intentionally NOT validated. The coordinator is a signaling s
 
 Deduplication behavior:
 
-- If a pending request already exists for the same `(groupId, requesterStablePubkey)`, the coordinator MUST return the existing record without error.
-- This provides idempotent store semantics. A requester can hold exactly one pending request per group at a time; the slot is freed only when the existing request is consumed (acked on a later fetch) or crosses the `maxAge` ceiling. Observation alone does not free it.
+- If a pending request already exists for the same `(groupId, requesterStablePubkey)`, the coordinator MUST refresh that record in place and return it: its `kp_ref` becomes the newly supplied one and its `at` is bumped past the previous value.
+- A requester therefore holds exactly one pending request per group at a time; the slot is freed only when the request is consumed (acked on a later fetch) or crosses the `maxAge` ceiling. Observation alone does not free it.
+- Because the refreshed record carries a new `(requester, at)` pair, an ack recorded for the previous request cannot retire it. This keeps a re-request from being silently discarded by the admin's next fetch, and lets the admin accept with the requester's current KeyPackage.
 
 Last-resort KeyPackages:
 
@@ -343,8 +344,9 @@ A slow admin may poll pending requests, see a notification, and not act on it fo
 
 The requester publishes a new KeyPackage and calls `storeJoinRequest` again with the new `kp_ref`.
 
-- While the previous request is still pending, the dedup check returns the existing record. The requester cannot replace it by re-storing.
-- The requester must wait for the admin to handle (consume) the old request, or for it to cross the `maxAge` ceiling, before a new request with the updated `kp_ref` can be stored.
+- While the previous request is still pending, the coordinator refreshes that row in place: the stored `kp_ref` becomes the new one and `at` advances.
+- This is a no-wait update. The requester does not have to wait for the admin to consume the old request first, and the admin's next fetch returns the refreshed record rather than a stale one.
+- An ack the admin captured before the refresh names the old `(requester, at)` pair and therefore cannot retire the refreshed record; the admin sees it again and acts on the current KeyPackage.
 
 #### 9.4 Group Doesn't Exist
 

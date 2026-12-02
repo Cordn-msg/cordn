@@ -8,6 +8,7 @@ import type {
   GroupRoutingRecord,
   JoinRequestRecord,
   IterateGroupMessagesInput,
+  PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -65,7 +66,7 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
 
   listAllKeyPackages(
     stablePubkeys?: readonly string[],
-  ): PublishedKeyPackageRecord[] {
+  ): PublishedKeyPackageMetadata[] {
     return [...this.iterateAllKeyPackages(undefined, undefined, stablePubkeys)];
   }
 
@@ -73,7 +74,7 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     afterSequence = 0,
     beforeSequence = Number.POSITIVE_INFINITY,
     stablePubkeys?: readonly string[],
-  ): Iterable<PublishedKeyPackageRecord> {
+  ): Iterable<PublishedKeyPackageMetadata> {
     const identities = stablePubkeys && new Set(stablePubkeys);
     const records: PublishedKeyPackageRecord[] = [];
     for (const [identity, keyPackages] of this.keyPackagesByIdentity) {

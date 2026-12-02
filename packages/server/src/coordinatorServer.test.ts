@@ -1455,13 +1455,10 @@ describe("CoordinatorAdapter", () => {
     });
 
     let secondMessageBytes: Uint8Array | null = null;
-    const originalFetchManyGroupMessages =
-      coordinator.fetchManyGroupMessages.bind(coordinator);
-    coordinator.fetchManyGroupMessages = ((input) => {
-      if (
-        input.groups.some((group) => group.groupId === "group-many-race") &&
-        secondMessageBytes
-      ) {
+    const originalIterateGroupMessages =
+      coordinator.iterateGroupMessages.bind(coordinator);
+    coordinator.iterateGroupMessages = ((input) => {
+      if (input.groupId === "group-many-race" && secondMessageBytes) {
         coordinator.postGroupMessage({
           groupId: "group-many-race",
           opaqueMessage: secondMessageBytes,
@@ -1469,8 +1466,8 @@ describe("CoordinatorAdapter", () => {
         secondMessageBytes = null;
       }
 
-      return originalFetchManyGroupMessages(input);
-    }) as typeof coordinator.fetchManyGroupMessages;
+      return originalIterateGroupMessages(input);
+    }) as typeof coordinator.iterateGroupMessages;
 
     const secondMessage = await createApplicationMessageBytes({
       state: firstMessage.newState,
@@ -1799,6 +1796,46 @@ describe("CoordinatorAdapter", () => {
         clientPubkey: `${alice.actor.stablePubkey.slice(0, 12)}…`,
       },
     });
+  });
+
+  test("a rejected last-resort replacement keeps the existing package", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-last-resort-rejected");
+    const regular = await createMemberArtifacts(actor);
+    const firstLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const secondLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const submit = async (kp_ref: string, member: typeof regular) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+    );
+
+    await submit("occupied-ref", regular);
+    await submit("last-resort-ref", firstLastResort);
+
+    // The replacement inserts under an occupied ref, so the insert fails after
+    // quota eviction would have removed the current last-resort package.
+    await expect(submit("occupied-ref", secondLastResort)).rejects.toThrow(
+      "Key package ref already published",
+    );
+    expect(coordinator.getKeyPackage("last-resort-ref")).not.toBeNull();
   });
 
   test("replaces the previous last-resort key package for the same identity", async () => {

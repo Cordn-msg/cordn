@@ -4,14 +4,19 @@ import type { ConsumedJoinRequestRef, ConsumedWelcomeRef } from "@cordn/core";
 
 export type { ConsumedJoinRequestRef, ConsumedWelcomeRef };
 
-export interface PublishedKeyPackageRecord {
+/** Listing fields only. `kp_list` never reads the MLS body, so listing must
+ *  not pay to decode it. */
+export interface PublishedKeyPackageMetadata {
   /** Internal insertion sequence used for opaque, deletion-safe pagination. */
   sequence?: number;
   stablePubkey: string;
-  keyPackage: KeyPackage;
   keyPackageRef: string;
   isLastResort: boolean;
   publishedAt: number;
+}
+
+export interface PublishedKeyPackageRecord extends PublishedKeyPackageMetadata {
+  keyPackage: KeyPackage;
   publicationEvent: NostrEvent;
 }
 
@@ -100,6 +105,6 @@ export interface FetchManyGroupMessagesInput {
 export type SubscribeManyGroupMessagesInput = FetchManyGroupMessagesInput;
 
 export interface FetchManyPendingJoinRequestsInput {
-  groups: { groupId: string; afterSequence?: number }[];
+  groups: { groupId: string }[];
   consumed?: ConsumedJoinRequestWithGroupRef[];
 }

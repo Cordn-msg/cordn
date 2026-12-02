@@ -12,6 +12,7 @@ export type {
   GroupRoutingRecord,
   JoinRequestRecord,
   PostGroupMessageInput,
+  PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,
   StoreWelcomeInput,

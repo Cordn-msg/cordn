@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { createGroup, unsafeTestingAuthenticationService } from "ts-mls";
 
 import { Coordinator } from "./coordinator.ts";
+import { SqliteCoordinatorStorage } from "./storage/sqliteStorage.ts";
 import {
   createActor,
   createKeyPackageRef,
@@ -942,6 +943,12 @@ describe("Coordinator group message flow", () => {
 
     const iterator = subscription.messages[Symbol.asyncIterator]();
 
+    // Backlog first: the message stored before subscribing is replayed.
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { cursor: firstMessage.cursor, groupId: "group-live" },
+    });
+
     const secondMessage = coordinator.postGroupMessage({
       groupId: "group-live",
       opaqueMessage: Uint8Array.from([4, 5, 6]),
@@ -1019,6 +1026,65 @@ describe("Coordinator group message flow", () => {
       value: undefined,
       done: true,
     });
+  });
+
+  test("close() drains replay iterators before closing storage", async () => {
+    const storage = new SqliteCoordinatorStorage({ path: ":memory:" });
+    const coordinator = new Coordinator({ storage, cleanupIntervalMs: 0 });
+
+    for (let index = 0; index < 600; index += 1) {
+      coordinator.postGroupMessage({
+        groupId: "group-close",
+        opaqueMessage: Uint8Array.of(index % 251),
+      });
+    }
+
+    // A live replay holds an open SQLite iterator; closing the database first
+    // throws "connection is busy".
+    coordinator.subscribeGroupMessages({ groupId: "group-close" });
+
+    await expect(coordinator.close()).resolves.toBeUndefined();
+    expect(() => storage.getLastKeyPackageSequence()).toThrow();
+  });
+
+  test("aborts a subscription that falls too far behind during replay", async () => {
+    const coordinator = new Coordinator({
+      cleanupIntervalMs: 0,
+      maxBufferedLiveBytes: 8,
+    });
+
+    for (let index = 0; index < 400; index += 1) {
+      coordinator.postGroupMessage({
+        groupId: "group-behind",
+        opaqueMessage: Uint8Array.of(index % 251),
+      });
+    }
+
+    const subscription = coordinator.subscribeGroupMessages({
+      groupId: "group-behind",
+      afterCursor: 0,
+    });
+    const iterator = subscription.messages[Symbol.asyncIterator]();
+
+    // Let replay reach the queue high-water mark without a consumer.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    coordinator.postGroupMessage({
+      groupId: "group-behind",
+      opaqueMessage: new Uint8Array(64),
+    });
+
+    let failure: Error | undefined;
+    for (let read = 0; read < 401 && !failure; read += 1) {
+      try {
+        const result = await iterator.next();
+        if (result.done) break;
+      } catch (error) {
+        failure = error as Error;
+      }
+    }
+
+    expect(failure?.message).toContain("fell too far behind");
+    subscription.unsubscribe();
   });
 
   test("multi-group subscription deduplicates repeated group registrations during cleanup", async () => {

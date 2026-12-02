@@ -32,6 +32,12 @@ export interface ServerRuntimeConfig {
       burst: number;
       idleTtlMs: number;
     };
+    inboundByteRate: {
+      enabled: boolean;
+      refillPerMinute: number;
+      burst: number;
+      idleTtlMs: number;
+    };
     keyPackageQuota: {
       maxPerIdentity: number;
       maxLastResortPerIdentity: number;
@@ -159,6 +165,24 @@ export function readServerRuntimeConfig(
             "CORDN_RATE_LIMIT_IDLE_TTL_SECONDS",
             3600,
           ) * 1000,
+      },
+      // One shared bucket over inbound MLS payload bytes, so a fresh identity
+      // per request cannot sidestep the per-caller limiter.
+      inboundByteRate: {
+        enabled:
+          readOptionalBooleanEnv(env, "CORDN_INBOUND_BYTE_LIMIT_ENABLED") ??
+          true,
+        refillPerMinute: readPositiveIntegerEnv(
+          env,
+          "CORDN_MAX_INBOUND_BYTES_PER_MINUTE",
+          32 * 1024 * 1024,
+        ),
+        burst: readPositiveIntegerEnv(
+          env,
+          "CORDN_MAX_INBOUND_BYTES_BURST",
+          8 * 1024 * 1024,
+        ),
+        idleTtlMs: 0,
       },
       keyPackageQuota: {
         maxPerIdentity: readPositiveIntegerEnv(

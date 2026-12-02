@@ -9,6 +9,7 @@ import type {
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
+  PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -64,12 +65,12 @@ export interface CoordinatorStorage {
   listKeyPackagesForIdentity(stablePubkey: string): PublishedKeyPackageRecord[];
   listAllKeyPackages(
     stablePubkeys?: readonly string[],
-  ): PublishedKeyPackageRecord[];
+  ): PublishedKeyPackageMetadata[];
   iterateAllKeyPackages(
     afterSequence?: number,
     beforeSequence?: number,
     stablePubkeys?: readonly string[],
-  ): Iterable<PublishedKeyPackageRecord>;
+  ): Iterable<PublishedKeyPackageMetadata>;
   getLastKeyPackageSequence(): number;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   removeKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;

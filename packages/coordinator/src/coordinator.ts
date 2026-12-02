@@ -8,6 +8,7 @@ import type {
   GroupRoutingRecord,
   JoinRequestRecord,
   PostGroupMessageInput,
+  PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,
   IterateGroupMessagesInput,
@@ -35,6 +36,10 @@ export interface CoordinatorOptions {
    *  (programmatic/test override; the production cadence is not env-tunable —
    *  only the max-age policy is, via CORDN_MAX_AGE_DAYS). */
   cleanupIntervalMs?: number;
+  /** Live records buffered while the backlog replays. Exceeding it aborts the
+   *  subscription so the client reconnects from its last cursor. Default:
+   *  32 MiB. */
+  maxBufferedLiveBytes?: number;
   /** Max age in ms for welcome and join request records. Records older than
    *  this are deleted. Set to 0 or negative to disable (keep forever).
    *  Default: 30 days (2_592_000_000).
@@ -44,6 +49,10 @@ export interface CoordinatorOptions {
   maxAgeMs?: number;
 }
 
+/** Backlog replay paces itself against this many queued-but-unread records,
+ *  so a long catch-up is streamed instead of materialized. */
+const REPLAY_HIGH_WATER_MARK = 256;
+
 class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
   private readonly values: GroupMessageRecord[] = [];
   private nextValueIndex = 0;
@@ -51,6 +60,7 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     resolve: (result: IteratorResult<GroupMessageRecord>) => void;
     reject: (error: unknown) => void;
   }> = [];
+  private readonly spaceWaiters: Array<() => void> = [];
   private closed = false;
   private aborted: unknown = null;
 
@@ -77,6 +87,9 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     for (const waiter of this.waiters.splice(0)) {
       waiter.resolve({ value: undefined, done: true });
     }
+    for (const release of this.spaceWaiters.splice(0)) {
+      release();
+    }
   }
 
   abort(error: unknown): void {
@@ -87,6 +100,22 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     this.aborted = error;
     for (const waiter of this.waiters.splice(0)) {
       waiter.reject(error);
+    }
+    for (const release of this.spaceWaiters.splice(0)) {
+      release();
+    }
+  }
+
+  /** Resolves once the consumer has drained below the high-water mark. */
+  async reserve(): Promise<void> {
+    while (
+      this.values.length - this.nextValueIndex >= REPLAY_HIGH_WATER_MARK &&
+      !this.closed &&
+      !this.aborted
+    ) {
+      await new Promise<void>((resolve) => {
+        this.spaceWaiters.push(resolve);
+      });
     }
   }
 
@@ -104,6 +133,9 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
             this.values.splice(0, this.nextValueIndex);
             this.nextValueIndex = 0;
           }
+
+          const release = this.spaceWaiters.shift();
+          release?.();
 
           return { value, done: false };
         }
@@ -137,7 +169,6 @@ interface GroupMessageSubscription {
 
 interface GroupMessageSubscriber {
   push(record: GroupMessageRecord): void;
-  replay?(records: GroupMessageRecord[]): void;
   close(): void;
 }
 
@@ -156,10 +187,15 @@ export class Coordinator {
     number
   >();
   private readonly cleanupTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly maxBufferedLiveBytes: number;
+  /** Running backlog replays, awaited by close() so none holds a storage
+   *  iterator open when the backend shuts down. */
+  private readonly replays = new Set<Promise<void>>();
 
   constructor(options: CoordinatorOptions = {}) {
     this.storage = options.storage ?? new InMemoryCoordinatorStorage();
     this.now = options.now ?? Date.now;
+    this.maxBufferedLiveBytes = options.maxBufferedLiveBytes ?? 33_554_432;
 
     const intervalMs = options.cleanupIntervalMs ?? 21_600_000; // 6 hours
     if (intervalMs > 0) {
@@ -197,7 +233,7 @@ export class Coordinator {
 
   listAllKeyPackages(
     stablePubkeys?: readonly string[],
-  ): PublishedKeyPackageRecord[] {
+  ): PublishedKeyPackageMetadata[] {
     return this.storage.listAllKeyPackages(stablePubkeys);
   }
 
@@ -205,7 +241,7 @@ export class Coordinator {
     afterSequence?: number,
     beforeSequence?: number,
     stablePubkeys?: readonly string[],
-  ): Iterable<PublishedKeyPackageRecord> {
+  ): Iterable<PublishedKeyPackageMetadata> {
     return this.storage.iterateAllKeyPackages(
       afterSequence,
       beforeSequence,
@@ -353,10 +389,23 @@ export class Coordinator {
     return this.storage.deleteExpiredJoinRequests(maxAgeThreshold);
   }
 
-  close(): void {
+  async close(): Promise<void> {
     if (this.cleanupTimer) {
       clearInterval(this.cleanupTimer);
     }
+
+    for (const subscribers of this.groupSubscribers.values()) {
+      for (const subscriber of subscribers) {
+        subscriber.close();
+      }
+    }
+    this.groupSubscribers.clear();
+    this.subscriberRefcounts.clear();
+
+    // Replays close their storage iterators on the next tick; closing the
+    // database while one is still open throws "connection is busy".
+    await Promise.all([...this.replays]);
+    this.storage.close?.();
   }
 
   postGroupMessage(input: PostGroupMessageInput): GroupMessageRecord {
@@ -389,18 +438,7 @@ export class Coordinator {
   subscribeGroupMessages(
     input: SubscribeGroupMessagesInput,
   ): GroupMessageSubscription {
-    const queue = new AsyncMessageQueue();
-    const subscriber: GroupMessageSubscriber = queue;
-
-    this.addGroupSubscriber(input.groupId, subscriber);
-
-    return {
-      messages: queue,
-      unsubscribe: () => {
-        subscriber.close();
-        this.removeGroupSubscriber(input.groupId, subscriber);
-      },
-    };
+    return this.subscribeManyGroupMessages({ groups: [input] });
   }
 
   subscribeManyGroupMessages(
@@ -408,12 +446,16 @@ export class Coordinator {
   ): GroupMessageSubscription {
     const queue = new AsyncMessageQueue();
     const cursorsByGroup = new Map<string, number>();
-    const liveBuffer: GroupMessageRecord[] = [];
-    let replayingBacklog = true;
     for (const group of input.groups) {
       cursorsByGroup.set(group.groupId, group.afterCursor ?? 0);
     }
     const groupIds = [...cursorsByGroup.keys()];
+
+    let replayingBacklog = true;
+    let stopped = false;
+    let liveBytes = 0;
+    const liveBuffer: GroupMessageRecord[] = [];
+
     const emitIfNew = (record: GroupMessageRecord): void => {
       const lastEmittedCursor = cursorsByGroup.get(record.groupId) ?? 0;
       if (record.cursor <= lastEmittedCursor) {
@@ -423,33 +465,68 @@ export class Coordinator {
       cursorsByGroup.set(record.groupId, record.cursor);
       queue.push(record);
     };
+
     const subscriber: GroupMessageSubscriber = {
+      close: () => {
+        stopped = true;
+        queue.close();
+      },
       push: (record) => {
-        if (replayingBacklog) {
-          liveBuffer.push(record);
+        if (!replayingBacklog) {
+          emitIfNew(record);
           return;
         }
 
-        emitIfNew(record);
-      },
-      replay: (records) => {
-        for (const record of records) {
-          emitIfNew(record);
+        liveBuffer.push(record);
+        liveBytes += record.opaqueMessage.byteLength;
+        if (liveBytes > this.maxBufferedLiveBytes) {
+          // Falling behind during catch-up must not grow memory without bound.
+          // Failing the stream lets the client reconnect from its last cursor.
+          queue.abort(
+            new Error(
+              "Subscription fell too far behind during backlog replay; reconnect from your last cursor",
+            ),
+          );
         }
       },
-      close: () => queue.close(),
     };
 
+    // Subscribe before reading backlog so a post that lands mid-setup is
+    // buffered rather than lost between the snapshot and the first write.
     for (const groupId of groupIds) {
       this.addGroupSubscriber(groupId, subscriber);
     }
 
-    const backlog = this.fetchManyGroupMessages(input);
-    subscriber.replay?.(backlog);
-    replayingBacklog = false;
-    for (const record of liveBuffer.splice(0)) {
-      subscriber.push(record);
-    }
+    const replay = (async () => {
+      try {
+        for (const groupId of groupIds) {
+          for (const record of this.iterateGroupMessages({
+            groupId,
+            afterCursor: cursorsByGroup.get(groupId) ?? 0,
+          })) {
+            if (stopped) {
+              return;
+            }
+
+            await queue.reserve();
+            emitIfNew(record);
+          }
+        }
+
+        replayingBacklog = false;
+        for (const record of liveBuffer.splice(0)) {
+          emitIfNew(record);
+        }
+        liveBytes = 0;
+      } catch (error) {
+        queue.abort(error);
+      }
+    })();
+    this.replays.add(replay);
+    void replay.then(
+      () => this.replays.delete(replay),
+      () => this.replays.delete(replay),
+    );
 
     return {
       messages: queue,

@@ -107,6 +107,40 @@ describe.each<StorageFixture>([
         row.detail?.includes("idx_welcomes_consumed_ref"),
       ),
     ).toBe(true);
+
+    // One index serves cursor allocation and ranged reads; a duplicate on the
+    // same columns only cost write and disk time.
+    const groupMessageIndexes = internals.database
+      .prepare("PRAGMA index_list('group_messages')")
+      .all();
+    expect(groupMessageIndexes.map((index) => index.name)).not.toContain(
+      "idx_group_messages_group_cursor",
+    );
+  });
+
+  test("lists key packages without decoding their MLS body", async () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+
+    if (!(storage instanceof SqliteCoordinatorStorage)) {
+      return;
+    }
+
+    // A corrupt body would fail KeyPackage decoding; listing must never read it.
+    const internals = storage as unknown as {
+      database: {
+        prepare: (sql: string) => { run: (...params: unknown[]) => unknown };
+      };
+    };
+    internals.database
+      .prepare(
+        "INSERT INTO key_packages (stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json) VALUES (?, ?, ?, 0, 1, '{}')",
+      )
+      .run("identity", "undecodable-ref", Buffer.from([1, 2, 3]));
+
+    expect(
+      storage.listAllKeyPackages().map((record) => record.keyPackageRef),
+    ).toEqual(["undecodable-ref"]);
   });
   test("publishes, lists, consumes, in FIFO order", async () => {
     const storage = createStorage();
@@ -786,6 +820,27 @@ describe.each<StorageFixture>([
         afterCursor: 1,
       }),
     ).toEqual([]);
+  });
+
+  test("bounds per-group multi-group reads like single-group reads", () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+    const coordinator = createCoordinatorWithStorage(storage);
+
+    for (let index = 0; index < 3; index += 1) {
+      coordinator.postGroupMessage({
+        groupId: "group-limit",
+        opaqueMessage: Uint8Array.of(index),
+      });
+    }
+
+    expect(
+      coordinator
+        .fetchManyGroupMessages({
+          groups: [{ groupId: "group-limit", limit: 1 }],
+        })
+        .map((record) => record.cursor),
+    ).toEqual([1]);
   });
 
   test("fetches many group messages with independent cursors in input group order", () => {

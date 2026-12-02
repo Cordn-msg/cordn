@@ -25,6 +25,12 @@ describe("readServerRuntimeConfig", () => {
         burst: 160,
         idleTtlMs: 3_600_000,
       },
+      inboundByteRate: {
+        enabled: true,
+        refillPerMinute: 32 * 1024 * 1024,
+        burst: 8 * 1024 * 1024,
+        idleTtlMs: 0,
+      },
       keyPackageQuota: {
         maxPerIdentity: 50,
         maxLastResortPerIdentity: 1,
@@ -62,6 +68,8 @@ describe("readServerRuntimeConfig", () => {
       CORDN_RATE_LIMIT_REFILL_PER_MINUTE: "400",
       CORDN_RATE_LIMIT_BURST: "120",
       CORDN_RATE_LIMIT_IDLE_TTL_SECONDS: "10",
+      CORDN_MAX_INBOUND_BYTES_PER_MINUTE: "1048576",
+      CORDN_MAX_INBOUND_BYTES_BURST: "262144",
       CORDN_MAX_KEY_PACKAGES_PER_IDENTITY: "75",
       CORDN_MAX_LAST_RESORT_KEY_PACKAGES_PER_IDENTITY: "2",
       CORDN_LOG_ABUSE_REJECTIONS: "0",
@@ -73,6 +81,12 @@ describe("readServerRuntimeConfig", () => {
         refillPerMinute: 400,
         burst: 120,
         idleTtlMs: 10_000,
+      },
+      inboundByteRate: {
+        enabled: true,
+        refillPerMinute: 1_048_576,
+        burst: 262_144,
+        idleTtlMs: 0,
       },
       keyPackageQuota: {
         maxPerIdentity: 75,

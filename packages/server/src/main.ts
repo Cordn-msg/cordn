@@ -86,8 +86,7 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string): void => {
     logger.info({ signal }, "cordn server shutting down");
-    server.close();
-    process.exit(0);
+    void server.close().finally(() => process.exit(0));
   };
 
   process.once("SIGTERM", () => shutdown("SIGTERM"));

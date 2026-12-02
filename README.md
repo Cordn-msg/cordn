@@ -65,6 +65,8 @@ Runtime configuration is loaded from [`.env.example`](.env.example) keys using t
 
 Basic anti-abuse protection is enabled by default in [`packages/server/src/`](packages/server/src/) with a homogeneous token bucket keyed by injected client pubkey. Operators can tune it with `CORDN_RATE_LIMIT_ENABLED`, `CORDN_RATE_LIMIT_REFILL_PER_MINUTE`, `CORDN_RATE_LIMIT_BURST`, and `CORDN_RATE_LIMIT_IDLE_TTL_SECONDS`.
 
+Because Nostr identities are free to create, the per-caller bucket alone cannot bound storage growth. A second, server-wide bucket meters inbound MLS payload bytes under `CORDN_MAX_INBOUND_BYTES_PER_MINUTE` (default 32 MiB) with `CORDN_MAX_INBOUND_BYTES_BURST` (default 8 MiB), and `CORDN_INBOUND_BYTE_LIMIT_ENABLED=false` turns it off.
+
 Key package storage quotas are also configurable per stable identity. `CORDN_MAX_KEY_PACKAGES_PER_IDENTITY` limits the total number of published key packages per identity, and `CORDN_MAX_LAST_RESORT_KEY_PACKAGES_PER_IDENTITY` limits retained last-resort key packages. When the last-resort quota is reached, publishing a new last-resort key package replaces the oldest retained one instead of failing.
 
 The runnable server enables both CEP-22 oversized transfer and CEP-41 open streams in [`connectServer()`](packages/server/src/coordinatorServer.ts:40). Reliable clients must support both profiles. The pagination and stream record-framing contracts are defined in [`spec/00.md`](spec/00.md).
