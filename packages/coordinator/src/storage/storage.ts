@@ -65,6 +65,9 @@ export interface CoordinatorStorage {
   listAllKeyPackages(
     options?: ListAllKeyPackagesOptions,
   ): PublishedKeyPackageRecord[];
+  iterateAllKeyPackages(
+    afterSequence?: number,
+  ): Iterable<PublishedKeyPackageRecord>;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   removeKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   consumeKeyPackage(identifier: string): PublishedKeyPackageRecord | null;
@@ -81,6 +84,14 @@ export interface CoordinatorStorage {
     targetStablePubkey: string,
     consumed?: ConsumedWelcomeRef[],
   ): WelcomeQueueRecord[];
+  consumePendingWelcomes(
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ): void;
+  iteratePendingWelcomes(
+    targetStablePubkey: string,
+    afterSequence?: number,
+  ): Iterable<WelcomeQueueRecord>;
   /**
    * Delete welcomes older than the max-age ceiling.
    *
@@ -102,6 +113,14 @@ export interface CoordinatorStorage {
     groupId: string,
     consumed?: ConsumedJoinRequestRef[],
   ): JoinRequestRecord[];
+  consumePendingJoinRequests(
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ): void;
+  iteratePendingJoinRequests(
+    groupId: string,
+    afterSequence?: number,
+  ): Iterable<JoinRequestRecord>;
   /**
    * Fetch all pending join requests for multiple groups.
    *
@@ -128,6 +147,9 @@ export interface CoordinatorStorage {
    * omitting it preserves the legacy unbounded behavior.
    */
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[];
+  iterateGroupMessages(
+    input: FetchGroupMessagesInput,
+  ): Iterable<GroupMessageRecord>;
   /**
    * Fetch messages for multiple groups while preserving independent per-group
    * cursor semantics. Results must be ordered by input group order, then cursor

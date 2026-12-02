@@ -114,6 +114,72 @@ describe("coordinator transport encryption", () => {
     expect(stored.next).toBeUndefined();
   });
 
+  test("splits large welcome ack backlogs into bounded requests", async () => {
+    const { server, client } = await setup();
+    const consumedLengths: number[] = [];
+    const fetchWelcomes = server.adapter.fetchPendingWelcomes.bind(
+      server.adapter,
+    );
+    server.adapter.fetchPendingWelcomes = (input, extra) => {
+      consumedLengths.push(input.consumed?.length ?? 0);
+      return fetchWelcomes(input, extra);
+    };
+
+    const consumed = Array.from({ length: 501 }, (_, index) => ({
+      kp_ref: `kp-ref-${index}`,
+      at: index + 1,
+    }));
+    const result = await client.FetchPendingWelcomes({ consumed });
+
+    expect(result.welcomes).toEqual([]);
+    // Every ack was delivered, none exceeded the per-request bound.
+    expect(consumedLengths).toEqual([500, 1]);
+  });
+
+  test("splits large join-request ack backlogs and follows group pages", async () => {
+    const { server, client } = await setup();
+    const consumedLengths: number[] = [];
+    const limits: Array<number | undefined> = [];
+    const fetchJoinRequests = server.adapter.fetchManyPendingJoinRequests.bind(
+      server.adapter,
+    );
+    server.adapter.fetchManyPendingJoinRequests = (input) => {
+      consumedLengths.push(input.consumed?.length ?? 0);
+      limits.push(input.limit);
+      return fetchJoinRequests(input);
+    };
+
+    for (let index = 0; index < 3; index += 1) {
+      server.coordinator.storeJoinRequest({
+        groupId: "join-paged",
+        requesterStablePubkey: `requester-${index}`,
+        keyPackageRef: `kp-ref-${index}`,
+      });
+    }
+    const consumed = Array.from({ length: 501 }, (_, index) => ({
+      gid: "join-paged",
+      pk: `requester-${index}`,
+      at: index + 1,
+    }));
+
+    const result = await client.FetchManyPendingJoinRequests({
+      groups: [{ gid: "join-paged" }],
+      consumed,
+      limit: 1,
+    });
+
+    // Three single-record pages are followed and aggregated transparently.
+    expect(result.requests.map((request) => request.pk)).toEqual([
+      "requester-0",
+      "requester-1",
+      "requester-2",
+    ]);
+    expect(consumedLengths.length).toBeGreaterThan(1);
+    expect(Math.max(...consumedLengths)).toBeLessThanOrEqual(500);
+    // The CLI followed the server continuation until it was absent.
+    expect(limits.slice(0, 2)).toEqual([1, 1]);
+  });
+
   test("accepts a legacy full response without a continuation", async () => {
     const { server, client } = await setup();
     for (let index = 0; index < 3; index += 1) {

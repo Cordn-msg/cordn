@@ -34,7 +34,7 @@ interface SqliteCoordinatorStorageOptions {
 }
 
 interface KeyPackageRow {
-  id?: number;
+  id: number;
   stable_pubkey: string;
   key_package_ref: string;
   key_package_bytes: Buffer;
@@ -44,6 +44,7 @@ interface KeyPackageRow {
 }
 
 interface WelcomeRow {
+  id: number;
   target_stable_pubkey: string;
   key_package_reference: string;
   welcome_bytes: Buffer;
@@ -52,6 +53,7 @@ interface WelcomeRow {
 }
 
 interface JoinRequestRow {
+  id: number;
   group_id: string;
   requester_stable_pubkey: string;
   key_package_ref: string;
@@ -89,7 +91,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     KeyPackageRow
   >;
   private readonly listKeyPackagesPageStatement: Database.Statement<
-    [string, number],
+    [number, number],
     KeyPackageRow
   >;
   private readonly consumeKeyPackageByRefStatement: Database.Statement<
@@ -112,6 +114,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [string],
     WelcomeRow & { id: number }
   >;
+  private readonly iteratePendingWelcomesStatement: Database.Statement<
+    [string, number],
+    WelcomeRow & { id: number }
+  >;
   private readonly deleteExpiredWelcomesStatement: Database.Statement<[number]>;
   private readonly storeJoinRequestStatement: Database.Statement<
     [string, string, string, number]
@@ -125,6 +131,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
   >;
   private readonly fetchPendingJoinRequestsStatement: Database.Statement<
     [string],
+    JoinRequestRow & { id: number }
+  >;
+  private readonly iteratePendingJoinRequestsStatement: Database.Statement<
+    [string, number],
     JoinRequestRow & { id: number }
   >;
   private readonly deleteExpiredJoinRequestsStatement: Database.Statement<
@@ -166,6 +176,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [string, number, number],
     GroupMessageRow
   >;
+  private readonly iterateGroupMessagesStatement: Database.Statement<
+    [string, number],
+    GroupMessageRow
+  >;
   private readonly fetchManyGroupMessagesStatements = new Map<
     number,
     Database.Statement<unknown[], GroupMessageRow>
@@ -184,10 +198,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     targetStablePubkey: string,
     consumed?: ConsumedWelcomeRef[],
   ) => WelcomeRow[];
+  private readonly consumePendingWelcomesTransaction: (
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ) => void;
   private readonly fetchPendingJoinRequestsTransaction: (
     groupId: string,
     consumed?: ConsumedJoinRequestRef[],
   ) => JoinRequestRow[];
+  private readonly consumePendingJoinRequestsTransaction: (
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ) => void;
   private readonly fetchManyPendingJoinRequestsTransaction: (
     groupIds: string[],
     consumedByGroup?: Map<string, ConsumedJoinRequestRef[]>,
@@ -344,13 +366,13 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       ORDER BY id ASC
     `);
     this.listKeyPackagesPageStatement = this.database.prepare<
-      [string, number],
+      [number, number],
       KeyPackageRow
     >(`
       SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
       FROM key_packages
-      WHERE key_package_ref > ?
-      ORDER BY key_package_ref ASC
+      WHERE id > ?
+      ORDER BY id ASC
       LIMIT ?
     `);
     this.getKeyPackageByRefStatement = this.database.prepare<
@@ -404,6 +426,15 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       WHERE target_stable_pubkey = ?
       ORDER BY id ASC
     `);
+    this.iteratePendingWelcomesStatement = this.database.prepare<
+      [string, number],
+      WelcomeRow & { id: number }
+    >(`
+      SELECT id, target_stable_pubkey, key_package_reference, welcome_bytes, created_at, join_after_cursor
+      FROM welcomes
+      WHERE target_stable_pubkey = ? AND id > ?
+      ORDER BY id ASC
+    `);
     this.deleteExpiredWelcomesStatement = this.database.prepare<[number]>(
       "DELETE FROM welcomes WHERE created_at < ?",
     );
@@ -449,6 +480,15 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       SELECT id, group_id, requester_stable_pubkey, key_package_ref, created_at
       FROM join_requests
       WHERE group_id = ?
+      ORDER BY id ASC
+    `);
+    this.iteratePendingJoinRequestsStatement = this.database.prepare<
+      [string, number],
+      JoinRequestRow & { id: number }
+    >(`
+      SELECT id, group_id, requester_stable_pubkey, key_package_ref, created_at
+      FROM join_requests
+      WHERE group_id = ? AND id > ?
       ORDER BY id ASC
     `);
     this.deleteExpiredJoinRequestsStatement = this.database.prepare<[number]>(
@@ -521,6 +561,15 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       ORDER BY cursor ASC
       LIMIT ?
     `);
+    this.iterateGroupMessagesStatement = this.database.prepare<
+      [string, number],
+      GroupMessageRow
+    >(`
+      SELECT cursor, group_id, opaque_message, created_at
+      FROM group_messages
+      WHERE group_id = ? AND cursor > ?
+      ORDER BY cursor ASC
+    `);
 
     this.consumeKeyPackageByReferenceTransaction = this.database.transaction(
       (identifier: string) => {
@@ -563,6 +612,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       },
     );
 
+    this.consumePendingWelcomesTransaction = this.database.transaction(
+      (targetStablePubkey: string, consumed: ConsumedWelcomeRef[]) => {
+        for (const item of consumed) {
+          this.deleteConsumedWelcomeStatement.run(
+            targetStablePubkey,
+            item.keyPackageReference,
+            item.createdAt,
+          );
+        }
+      },
+    );
+
     this.fetchPendingJoinRequestsTransaction = this.database.transaction(
       (groupId: string, consumed?: ConsumedJoinRequestRef[]) => {
         for (const item of consumed ?? []) {
@@ -573,6 +634,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
           );
         }
         return this.fetchPendingJoinRequestsStatement.all(groupId);
+      },
+    );
+
+    this.consumePendingJoinRequestsTransaction = this.database.transaction(
+      (groupId: string, consumed: ConsumedJoinRequestRef[]) => {
+        for (const item of consumed) {
+          this.deleteConsumedJoinRequestStatement.run(
+            groupId,
+            item.requesterStablePubkey,
+            item.createdAt,
+          );
+        }
       },
     );
 
@@ -620,7 +693,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
             record.groupId,
             record.requesterStablePubkey,
           );
-          return record;
+          return { ...record, sequence: existing.id };
         }
 
         // New row — enforce the per-group cap only on the insert path. A
@@ -630,13 +703,13 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
           throw new Error("Too many pending join requests for this group");
         }
 
-        this.storeJoinRequestStatement.run(
+        const result = this.storeJoinRequestStatement.run(
           record.groupId,
           record.requesterStablePubkey,
           record.keyPackageRef,
           record.createdAt,
         );
-        return record;
+        return { ...record, sequence: Number(result.lastInsertRowid) };
       },
     );
 
@@ -672,7 +745,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
   publishKeyPackage(
     record: PublishedKeyPackageRecord,
   ): PublishedKeyPackageRecord {
-    this.publishKeyPackageStatement.run(
+    const result = this.publishKeyPackageStatement.run(
       record.stablePubkey,
       record.keyPackageRef,
       Buffer.from(encodeKeyPackage(record.keyPackage)),
@@ -681,7 +754,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       JSON.stringify(record.publicationEvent),
     );
 
-    return record;
+    return { ...record, sequence: Number(result.lastInsertRowid) };
   }
 
   listKeyPackagesForIdentity(
@@ -696,11 +769,22 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
   ): PublishedKeyPackageRecord[] {
     const rows = options
       ? this.listKeyPackagesPageStatement.all(
-          options.afterRef ?? "",
+          options.afterSequence ?? 0,
           options.limit,
         )
       : this.listAllKeyPackagesStatement.all();
     return rows.map((row) => this.mapKeyPackageRow(row));
+  }
+
+  *iterateAllKeyPackages(
+    afterSequence = 0,
+  ): Iterable<PublishedKeyPackageRecord> {
+    for (const row of this.listKeyPackagesPageStatement.iterate(
+      afterSequence,
+      Number.MAX_SAFE_INTEGER,
+    )) {
+      yield this.mapKeyPackageRow(row);
+    }
   }
 
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {
@@ -729,7 +813,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
   }
 
   storeWelcome(record: WelcomeQueueRecord): WelcomeQueueRecord {
-    this.storeWelcomeStatement.run(
+    const result = this.storeWelcomeStatement.run(
       record.targetStablePubkey,
       record.keyPackageReference,
       Buffer.from(encodeWelcome(record.welcome)),
@@ -737,7 +821,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       record.joinAfterCursor ?? null,
     );
 
-    return record;
+    return { ...record, sequence: Number(result.lastInsertRowid) };
   }
 
   fetchPendingWelcomes(
@@ -748,6 +832,25 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       targetStablePubkey,
       consumed,
     ).map((row) => this.mapWelcomeRow(row));
+  }
+
+  consumePendingWelcomes(
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ): void {
+    this.consumePendingWelcomesTransaction(targetStablePubkey, consumed);
+  }
+
+  *iteratePendingWelcomes(
+    targetStablePubkey: string,
+    afterSequence = 0,
+  ): Iterable<WelcomeQueueRecord> {
+    for (const row of this.iteratePendingWelcomesStatement.iterate(
+      targetStablePubkey,
+      afterSequence,
+    )) {
+      yield this.mapWelcomeRow(row);
+    }
   }
 
   deleteExpiredWelcomes(maxAgeThreshold: number): number {
@@ -769,6 +872,25 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     return this.fetchPendingJoinRequestsTransaction(groupId, consumed).map(
       (row) => this.mapJoinRequestRow(row),
     );
+  }
+
+  consumePendingJoinRequests(
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ): void {
+    this.consumePendingJoinRequestsTransaction(groupId, consumed);
+  }
+
+  *iteratePendingJoinRequests(
+    groupId: string,
+    afterSequence = 0,
+  ): Iterable<JoinRequestRecord> {
+    for (const row of this.iteratePendingJoinRequestsStatement.iterate(
+      groupId,
+      afterSequence,
+    )) {
+      yield this.mapJoinRequestRow(row);
+    }
   }
 
   fetchManyPendingJoinRequests(
@@ -810,6 +932,17 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
             );
 
     return rows.map((row) => this.mapGroupMessageRow(row));
+  }
+
+  *iterateGroupMessages(
+    input: FetchGroupMessagesInput,
+  ): Iterable<GroupMessageRecord> {
+    for (const row of this.iterateGroupMessagesStatement.iterate(
+      input.groupId,
+      input.afterCursor ?? 0,
+    )) {
+      yield this.mapGroupMessageRow(row);
+    }
   }
 
   fetchManyGroupMessages(
@@ -908,6 +1041,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
 
   private mapKeyPackageRow(row: KeyPackageRow): PublishedKeyPackageRecord {
     return {
+      sequence: row.id,
       stablePubkey: row.stable_pubkey,
       keyPackageRef: row.key_package_ref,
       keyPackage: decodeKeyPackage(toUint8Array(row.key_package_bytes)),
@@ -919,6 +1053,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
 
   private mapWelcomeRow(row: WelcomeRow): WelcomeQueueRecord {
     return {
+      sequence: row.id,
       targetStablePubkey: row.target_stable_pubkey,
       keyPackageReference: row.key_package_reference,
       welcome: decodeWelcome(toUint8Array(row.welcome_bytes)),
@@ -929,6 +1064,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
 
   private mapJoinRequestRow(row: JoinRequestRow): JoinRequestRecord {
     return {
+      sequence: row.id,
       groupId: row.group_id,
       requesterStablePubkey: row.requester_stable_pubkey,
       keyPackageRef: row.key_package_ref,

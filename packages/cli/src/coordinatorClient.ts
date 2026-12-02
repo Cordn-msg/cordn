@@ -121,7 +121,18 @@ function transportEncryptionOptions(
 
 const OPEN_STREAM_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
 const OPEN_STREAM_MAX_BUFFERED_CHUNKS = 256;
-const DEFAULT_COORDINATOR_PAGE_LIMIT = 500;
+// Local copies so a packed CLI keeps working against an older published
+// @cordn/core. bounds.test.ts keeps them inside the contract caps.
+/** @internal */ export const DEFAULT_COORDINATOR_PAGE_LIMIT = 500;
+/** @internal */ export const COORDINATOR_ACK_BATCH_SIZE = 500;
+
+function chunk<T>(values: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let offset = 0; offset < values.length; offset += size) {
+    chunks.push(values.slice(offset, offset + size));
+  }
+  return chunks;
+}
 
 function parseWireGroupMessage(value: string): GroupMessage {
   return groupMessageSchema.parse(JSON.parse(value));
@@ -314,6 +325,38 @@ export class cordnClient implements coordinatorClient {
       : (result.structuredContent as T);
   }
 
+  private async collectPages<
+    TInput extends { limit?: number },
+    TResult extends { next?: TInput },
+    TItem,
+  >(
+    input: TInput,
+    invoke: (input: TInput) => Promise<TResult>,
+    select: (result: TResult) => TItem[],
+    methodName: string,
+  ): Promise<TItem[]> {
+    const items: TItem[] = [];
+    const seen = new Set<string>();
+    let pageInput: TInput = {
+      ...input,
+      limit: input.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT,
+    };
+
+    while (true) {
+      const requestKey = JSON.stringify(pageInput);
+      if (seen.has(requestKey)) {
+        throw new Error(
+          `Coordinator returned a repeating ${methodName} continuation`,
+        );
+      }
+      seen.add(requestKey);
+      const result = await invoke(pageInput);
+      items.push(...select(result));
+      if (!result.next) return items;
+      pageInput = result.next;
+    }
+  }
+
   async PublishKeyPackage(
     input: PublishKeyPackageInput,
   ): Promise<PublishKeyPackageOutput> {
@@ -350,42 +393,50 @@ export class cordnClient implements coordinatorClient {
   async ListAvailableKeyPackages(
     args: ListAvailableKeyPackagesInput = {},
   ): Promise<ListAvailableKeyPackagesOutput> {
-    const keyPackages: ListAvailableKeyPackagesOutput["keyPackages"] = [];
-    const seen = new Set<string>();
-    let pageInput: ListAvailableKeyPackagesInput = {
-      ...args,
-      limit: args.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT,
+    return {
+      keyPackages: await this.collectPages(
+        args,
+        (input) =>
+          this.call(
+            "ephemeral",
+            COORDINATOR_METHODS.listAvailableKeyPackages,
+            input,
+            listAvailableKeyPackagesOutputSchema,
+          ),
+        (result) => result.keyPackages,
+        "kp_list",
+      ),
     };
-
-    while (true) {
-      const requestKey = JSON.stringify(pageInput);
-      if (seen.has(requestKey)) {
-        throw new Error(
-          "Coordinator returned a repeating kp_list continuation",
-        );
-      }
-      seen.add(requestKey);
-      const result = await this.call(
-        "ephemeral",
-        COORDINATOR_METHODS.listAvailableKeyPackages,
-        pageInput,
-        listAvailableKeyPackagesOutputSchema,
-      );
-      keyPackages.push(...result.keyPackages);
-      if (!result.next) return { keyPackages };
-      pageInput = result.next;
-    }
   }
 
   async FetchPendingWelcomes(
     args: FetchPendingWelcomesInput,
   ): Promise<FetchPendingWelcomesOutput> {
-    return this.call(
-      "stable",
-      COORDINATOR_METHODS.fetchPendingWelcomes,
-      args,
-      fetchPendingWelcomesOutputSchema,
-    );
+    const ackBatches = chunk(args.consumed ?? [], COORDINATOR_ACK_BATCH_SIZE);
+    for (const consumed of ackBatches.slice(0, -1)) {
+      await this.call(
+        "stable",
+        COORDINATOR_METHODS.fetchPendingWelcomes,
+        { consumed, limit: 1 },
+        fetchPendingWelcomesOutputSchema,
+      );
+    }
+    const consumed = ackBatches.at(-1);
+    const { consumed: _consumed, ...readArgs } = args;
+    return {
+      welcomes: await this.collectPages(
+        consumed ? { ...readArgs, consumed } : readArgs,
+        (input) =>
+          this.call(
+            "stable",
+            COORDINATOR_METHODS.fetchPendingWelcomes,
+            input,
+            fetchPendingWelcomesOutputSchema,
+          ),
+        (result) => result.welcomes,
+        "welcome_take",
+      ),
+    };
   }
 
   async StoreWelcome(input: StoreWelcomeInput): Promise<StoreWelcomeOutput> {
@@ -411,12 +462,35 @@ export class cordnClient implements coordinatorClient {
   async FetchManyPendingJoinRequests(
     input: FetchManyPendingJoinRequestsInput,
   ): Promise<FetchManyPendingJoinRequestsOutput> {
-    return this.call(
-      "ephemeral",
-      COORDINATOR_METHODS.fetchManyPendingJoinRequests,
-      input,
-      fetchManyPendingJoinRequestsOutputSchema,
-    );
+    const ackBatches = chunk(input.consumed ?? [], COORDINATOR_ACK_BATCH_SIZE);
+    for (const consumed of ackBatches.slice(0, -1)) {
+      await this.call(
+        "ephemeral",
+        COORDINATOR_METHODS.fetchManyPendingJoinRequests,
+        {
+          groups: input.groups.map((group) => ({ gid: group.gid })),
+          consumed,
+          limit: 1,
+        },
+        fetchManyPendingJoinRequestsOutputSchema,
+      );
+    }
+    const consumed = ackBatches.at(-1);
+    const { consumed: _consumed, ...readInput } = input;
+    return {
+      requests: await this.collectPages(
+        consumed ? { ...readInput, consumed } : readInput,
+        (pageInput) =>
+          this.call(
+            "ephemeral",
+            COORDINATOR_METHODS.fetchManyPendingJoinRequests,
+            pageInput,
+            fetchManyPendingJoinRequestsOutputSchema,
+          ),
+        (result) => result.requests,
+        "join_request_take_many",
+      ),
+    };
   }
 
   async PostGroupMessage(
@@ -433,31 +507,20 @@ export class cordnClient implements coordinatorClient {
   async FetchManyGroupMessages(
     input: FetchManyGroupMessagesInput,
   ): Promise<FetchManyGroupMessagesOutput> {
-    const messages: FetchManyGroupMessagesOutput["messages"] = [];
-    const seen = new Set<string>();
-    let pageInput: FetchManyGroupMessagesInput = {
-      ...input,
-      limit: input.limit ?? DEFAULT_COORDINATOR_PAGE_LIMIT,
+    return {
+      messages: await this.collectPages(
+        input,
+        (pageInput) =>
+          this.call(
+            "ephemeral",
+            COORDINATOR_METHODS.fetchManyGroupMessages,
+            pageInput,
+            fetchManyGroupMessagesOutputSchema,
+          ),
+        (result) => result.messages,
+        "msg_fetch_many",
+      ),
     };
-
-    while (true) {
-      const requestKey = JSON.stringify(pageInput);
-      if (seen.has(requestKey)) {
-        throw new Error(
-          "Coordinator returned a repeating msg_fetch_many continuation",
-        );
-      }
-      seen.add(requestKey);
-      const result = await this.call(
-        "ephemeral",
-        COORDINATOR_METHODS.fetchManyGroupMessages,
-        pageInput,
-        fetchManyGroupMessagesOutputSchema,
-      );
-      messages.push(...result.messages);
-      if (!result.next) return { messages };
-      pageInput = result.next;
-    }
   }
 
   async SubscribeManyGroupMessages(

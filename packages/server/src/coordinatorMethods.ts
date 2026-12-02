@@ -14,8 +14,16 @@ import {
   type Welcome,
 } from "ts-mls";
 
-import { isLastResortKeyPackage } from "@cordn/core";
-import type { GroupMessageRecord } from "@cordn/coordinator";
+import {
+  isLastResortKeyPackage,
+  MAX_COORDINATOR_KEY_PACKAGE_BYTES,
+  MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+} from "@cordn/core";
+import type {
+  GroupMessageRecord,
+  JoinRequestRecord,
+  WelcomeQueueRecord,
+} from "@cordn/coordinator";
 import { Coordinator } from "@cordn/coordinator";
 import {
   consumeKeyPackageInputSchema,
@@ -67,7 +75,7 @@ export interface AbuseProtectionOptions {
 function decodeKeyPackageBase64(kp_64: string): KeyPackage {
   try {
     return decodeExact(
-      assertNonEmptyBase64(kp_64, "kp_64"),
+      assertNonEmptyBase64(kp_64, "kp_64", MAX_COORDINATOR_KEY_PACKAGE_BYTES),
       keyPackageDecoder,
       "kp_64",
     );
@@ -79,7 +87,11 @@ function decodeKeyPackageBase64(kp_64: string): KeyPackage {
 function decodeWelcomeBase64(welcome_64: string): Welcome {
   try {
     return decodeWelcome(
-      assertNonEmptyBase64(welcome_64, "welcome_64"),
+      assertNonEmptyBase64(
+        welcome_64,
+        "welcome_64",
+        MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+      ),
       "welcome_64",
     );
   } catch {
@@ -93,7 +105,11 @@ function encodeWelcomeBase64(welcome: Welcome): string {
 
 function decodeOpaqueMessageBase64(msg_64: string): Uint8Array {
   try {
-    return assertNonEmptyBase64(msg_64, "msg_64");
+    return assertNonEmptyBase64(
+      msg_64,
+      "msg_64",
+      MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+    );
   } catch {
     throw new Error("Invalid msg_64");
   }
@@ -165,6 +181,24 @@ function mapAvailableKeyPackage(record: {
   };
 }
 
+function mapPendingWelcome(record: WelcomeQueueRecord) {
+  return {
+    kp_ref: record.keyPackageReference,
+    welcome_64: encodeWelcomeBase64(record.welcome),
+    at: record.createdAt,
+    after: record.joinAfterCursor,
+  };
+}
+
+function mapPendingJoinRequest(record: JoinRequestRecord) {
+  return {
+    gid: record.groupId,
+    pk: record.requesterStablePubkey,
+    kp_ref: record.keyPackageRef,
+    at: record.createdAt,
+  };
+}
+
 function getOpenStreamWriter(extra: ToolExtra): OpenStreamWriter {
   const stream = (extra._meta as { stream?: OpenStreamWriter } | undefined)
     ?.stream;
@@ -204,6 +238,57 @@ const textEncoder = new TextEncoder();
 
 function jsonBytes(value: unknown): number {
   return textEncoder.encode(JSON.stringify(value)).byteLength + 1;
+}
+
+function createPageCollector<R>(limit: number) {
+  const items: R[] = [];
+  let bytes = 0;
+
+  return {
+    get items() {
+      return items;
+    },
+    collect<T>(records: Iterable<T>, map: (record: T) => R) {
+      let last: T | undefined;
+      let hasMore = false;
+      for (const record of records) {
+        if (items.length >= limit) {
+          hasMore = true;
+          break;
+        }
+        const item = map(record);
+        const size = jsonBytes(item);
+        if (items.length > 0 && bytes + size > COORDINATOR_PAGE_MAX_BYTES) {
+          hasMore = true;
+          break;
+        }
+        items.push(item);
+        bytes += size;
+        last = record;
+      }
+      return { last, hasMore };
+    },
+  };
+}
+
+function decodeStorageCursor(cursor: string | undefined): number | undefined {
+  if (cursor === undefined) return undefined;
+  const sequence = Number(cursor);
+  if (
+    !Number.isSafeInteger(sequence) ||
+    sequence <= 0 ||
+    String(sequence) !== cursor
+  ) {
+    throw new Error("Invalid pagination cursor");
+  }
+  return sequence;
+}
+
+function encodeStorageCursor(record: { sequence?: number }): string {
+  if (record.sequence === undefined) {
+    throw new Error("Storage record is missing its pagination sequence");
+  }
+  return String(record.sequence);
 }
 
 function encodeWireMessage(record: GroupMessageRecord): string {
@@ -437,36 +522,26 @@ export class CoordinatorAdapter {
       };
     }
 
-    const records = this.coordinator.listAllKeyPackages({
-      afterRef: input.cursor,
-      limit: input.limit + 1,
-    });
-    const keyPackages: ReturnType<typeof mapAvailableKeyPackage>[] = [];
-    let bytes = 0;
-    let cursor = input.cursor;
-    let hasMore = false;
-
-    for (const record of records) {
-      if (keyPackages.length >= input.limit) {
-        hasMore = true;
-        break;
-      }
-      const keyPackage = mapAvailableKeyPackage(record);
-      const size = jsonBytes(keyPackage);
-      if (keyPackages.length > 0 && bytes + size > COORDINATOR_PAGE_MAX_BYTES) {
-        hasMore = true;
-        break;
-      }
-      keyPackages.push(keyPackage);
-      bytes += size;
-      cursor = record.keyPackageRef;
-    }
+    const page = createPageCollector<ReturnType<typeof mapAvailableKeyPackage>>(
+      input.limit,
+    );
+    const result = page.collect(
+      this.coordinator.iterateAllKeyPackages(decodeStorageCursor(input.cursor)),
+      mapAvailableKeyPackage,
+    );
 
     return {
       content: [],
       structuredContent: {
-        keyPackages,
-        ...(hasMore && cursor ? { next: { cursor, limit: input.limit } } : {}),
+        keyPackages: page.items,
+        ...(result.hasMore && result.last
+          ? {
+              next: {
+                cursor: encodeStorageCursor(result.last),
+                limit: input.limit,
+              },
+            }
+          : {}),
       },
     };
   }
@@ -508,23 +583,46 @@ export class CoordinatorAdapter {
     input: z.infer<typeof fetchPendingWelcomesInputSchema>,
     extra: ToolExtra,
   ) {
-    const records = this.coordinator.fetchPendingWelcomes(
-      requireClientPubkey(extra),
-      input.consumed?.map((c) => ({
-        keyPackageReference: c.kp_ref,
-        createdAt: c.at,
-      })),
-    );
+    const targetStablePubkey = requireClientPubkey(extra);
+    const consumed = input.consumed?.map((item) => ({
+      keyPackageReference: item.kp_ref,
+      createdAt: item.at,
+    }));
 
+    if (input.limit === undefined) {
+      return {
+        content: [],
+        structuredContent: {
+          welcomes: this.coordinator
+            .fetchPendingWelcomes(targetStablePubkey, consumed)
+            .map(mapPendingWelcome),
+        },
+      };
+    }
+
+    this.coordinator.consumePendingWelcomes(targetStablePubkey, consumed ?? []);
+    const page = createPageCollector<ReturnType<typeof mapPendingWelcome>>(
+      input.limit,
+    );
+    const result = page.collect(
+      this.coordinator.iteratePendingWelcomes(
+        targetStablePubkey,
+        decodeStorageCursor(input.cursor),
+      ),
+      mapPendingWelcome,
+    );
     return {
       content: [],
       structuredContent: {
-        welcomes: records.map((record) => ({
-          kp_ref: record.keyPackageReference,
-          welcome_64: encodeWelcomeBase64(record.welcome),
-          at: record.createdAt,
-          after: record.joinAfterCursor,
-        })),
+        welcomes: page.items,
+        ...(result.hasMore && result.last
+          ? {
+              next: {
+                cursor: encodeStorageCursor(result.last),
+                limit: input.limit,
+              },
+            }
+          : {}),
       },
     };
   }
@@ -583,26 +681,79 @@ export class CoordinatorAdapter {
     input: z.infer<typeof fetchManyPendingJoinRequestsInputSchema>,
   ) {
     // no extra available here; enforced in registration wrapper
-    const records = this.coordinator.fetchManyPendingJoinRequests({
-      groups: input.groups.map((group) => ({ groupId: group.gid })),
-      consumed: input.consumed?.map((c) => ({
-        groupId: c.gid,
-        requesterStablePubkey: c.pk,
-        createdAt: c.at,
-      })),
-    });
+    const requestedGroups = new Set(input.groups.map((group) => group.gid));
+    if (input.consumed?.some((item) => !requestedGroups.has(item.gid))) {
+      throw new Error("Consumed join request belongs to an unrequested group");
+    }
+    const consumed = input.consumed?.map((item) => ({
+      groupId: item.gid,
+      requesterStablePubkey: item.pk,
+      createdAt: item.at,
+    }));
+
+    if (input.limit === undefined) {
+      const records = this.coordinator.fetchManyPendingJoinRequests({
+        groups: input.groups.map((group) => ({ groupId: group.gid })),
+        consumed,
+      });
+
+      this.recordOperation("fetchManyPendingJoinRequests");
+      return {
+        content: [],
+        structuredContent: { requests: records.map(mapPendingJoinRequest) },
+      };
+    }
+
+    for (const group of input.groups) {
+      this.coordinator.consumePendingJoinRequests(
+        group.gid,
+        consumed
+          ?.filter((item) => item.groupId === group.gid)
+          .map((item) => ({
+            requesterStablePubkey: item.requesterStablePubkey,
+            createdAt: item.createdAt,
+          })) ?? [],
+      );
+    }
+
+    const page = createPageCollector<ReturnType<typeof mapPendingJoinRequest>>(
+      input.limit,
+    );
+    const nextGroups: z.infer<
+      typeof fetchManyPendingJoinRequestsInputSchema
+    >["groups"] = [];
+    let stopped = false;
+
+    for (const group of input.groups) {
+      if (stopped || page.items.length >= input.limit) {
+        stopped = true;
+        nextGroups.push(group);
+        continue;
+      }
+      const result = page.collect(
+        this.coordinator.iteratePendingJoinRequests(
+          group.gid,
+          decodeStorageCursor(group.cursor),
+        ),
+        mapPendingJoinRequest,
+      );
+      if (result.hasMore) {
+        stopped = true;
+        nextGroups.push({
+          gid: group.gid,
+          cursor: encodeStorageCursor(result.last!),
+        });
+      }
+    }
 
     this.recordOperation("fetchManyPendingJoinRequests");
-
     return {
       content: [],
       structuredContent: {
-        requests: records.map((record) => ({
-          gid: record.groupId,
-          pk: record.requesterStablePubkey,
-          kp_ref: record.keyPackageRef,
-          at: record.createdAt,
-        })),
+        requests: page.items,
+        ...(nextGroups.length > 0
+          ? { next: { groups: nextGroups, limit: input.limit } }
+          : {}),
       },
     };
   }
@@ -643,48 +794,31 @@ export class CoordinatorAdapter {
       };
     }
 
-    const messages: ReturnType<typeof mapGroupMessage>[] = [];
+    const page = createPageCollector<ReturnType<typeof mapGroupMessage>>(
+      input.limit,
+    );
     const nextGroups: z.infer<
       typeof fetchManyGroupMessagesInputSchema
     >["groups"] = [];
-    let bytes = 0;
     let stopped = false;
 
     for (const group of input.groups) {
-      if (stopped || messages.length >= input.limit) {
+      if (stopped || page.items.length >= input.limit) {
         stopped = true;
         nextGroups.push(group);
         continue;
       }
 
-      const remaining = input.limit - messages.length;
-      const records = this.coordinator.fetchGroupMessages({
-        groupId: group.gid,
-        afterCursor: group.after,
-        limit: remaining + 1,
-      });
-      let after = group.after;
-      let hasMore = false;
-
-      for (const record of records) {
-        if (messages.length >= input.limit) {
-          hasMore = true;
-          break;
-        }
-        const message = mapGroupMessage(record);
-        const size = jsonBytes(message);
-        if (messages.length > 0 && bytes + size > COORDINATOR_PAGE_MAX_BYTES) {
-          hasMore = true;
-          break;
-        }
-        messages.push(message);
-        bytes += size;
-        after = record.cursor;
-      }
-
-      if (hasMore) {
+      const result = page.collect(
+        this.coordinator.iterateGroupMessages({
+          groupId: group.gid,
+          afterCursor: group.after,
+        }),
+        mapGroupMessage,
+      );
+      if (result.hasMore) {
         stopped = true;
-        nextGroups.push({ ...group, after });
+        nextGroups.push({ ...group, after: result.last!.cursor });
       }
     }
 
@@ -692,7 +826,7 @@ export class CoordinatorAdapter {
     return {
       content: [],
       structuredContent: {
-        messages,
+        messages: page.items,
         ...(nextGroups.length > 0
           ? { next: { groups: nextGroups, limit: input.limit } }
           : {}),
@@ -900,7 +1034,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.fetchPendingWelcomes,
     {
       description:
-        "Fetch pending welcomes queued for the injected caller identity.",
+        "Fetch pending welcomes for the caller after retiring consumed refs. Pass limit for a bounded page and follow next until absent; omitting limit returns the legacy complete queue.",
       inputSchema: fetchPendingWelcomesInputSchema,
       outputSchema: fetchPendingWelcomesOutputSchema,
     },
@@ -939,7 +1073,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.fetchManyPendingJoinRequests,
     {
       description:
-        "Fetch pending join requests for multiple groups in a single call.",
+        "Fetch pending join requests after retiring consumed refs. Pass limit for a bounded multi-group page with independent group cursors; omitting limit returns the legacy complete result.",
       inputSchema: fetchManyPendingJoinRequestsInputSchema,
       outputSchema: fetchManyPendingJoinRequestsOutputSchema,
     },

@@ -1,7 +1,30 @@
 ---
-"@cordn/core": patch
-"@cordn/cli": patch
-"@cordn/server": patch
+"@cordn/core": minor
+"@cordn/coordinator": minor
+"@cordn/cli": minor
+"@cordn/server": minor
 ---
 
-Add opt-in count- and byte-bounded pagination to `msg_fetch_many` and `kp_list`, with self-contained continuations and transparent CLI page collection. Preserve legacy complete responses when `limit` is omitted, cap multi-group fan-out, and leave transport fragmentation entirely to the SDK by writing one newline-delimited record per CEP-41 write.
+Bound coordinator reads and harden inbound requests.
+
+`msg_fetch_many`, `kp_list`, `welcome_take`, and `join_request_take_many` now
+share one opt-in page model: a positive `limit`, a count and encoded-byte
+budget, and a self-contained `next` continuation that clients echo back.
+Omitting `limit` keeps the legacy complete response, so existing callers see no
+change. Cursors are opaque coordinator insertion sequences (numeric
+`(gid, after)` for messages), which keeps a page correct when the record behind
+an earlier cursor was consumed, removed, or retired. An individually oversized
+MLS record is returned alone rather than split or skipped.
+
+Storage gained lazy keyset reads in both backends, so a bounded page no longer
+materializes the rest of the queue. `consumed` acks are still retired before the
+first page is read, and the CLI now splits ack backlogs larger than the
+per-request cap across several calls while following all pages transparently.
+
+Inbound requests are bounded: pages (500), groups per request (100), acks and
+key-package removals per request (500), MLS payloads (1 MiB decoded), key
+packages (64 KiB decoded), and identifier lengths. Cursors sent without `limit`
+and duplicate group ids are rejected instead of silently ignored.
+
+Cordn no longer fragments stream records itself: it writes one
+newline-delimited record per CEP-41 write and leaves chunk sizing to the SDK.

@@ -201,6 +201,12 @@ export class Coordinator {
     return this.storage.listAllKeyPackages(options);
   }
 
+  iterateAllKeyPackages(
+    afterSequence?: number,
+  ): Iterable<PublishedKeyPackageRecord> {
+    return this.storage.iterateAllKeyPackages(afterSequence);
+  }
+
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {
     return this.storage.getKeyPackage(keyPackageRef);
   }
@@ -251,6 +257,23 @@ export class Coordinator {
     return this.storage.fetchPendingWelcomes(targetStablePubkey, consumed);
   }
 
+  consumePendingWelcomes(
+    targetStablePubkey: string,
+    consumed: ConsumedWelcomeRef[],
+  ): void {
+    this.storage.consumePendingWelcomes(targetStablePubkey, consumed);
+  }
+
+  iteratePendingWelcomes(
+    targetStablePubkey: string,
+    afterSequence?: number,
+  ): Iterable<WelcomeQueueRecord> {
+    return this.storage.iteratePendingWelcomes(
+      targetStablePubkey,
+      afterSequence,
+    );
+  }
+
   deleteExpiredWelcomes(maxAgeThreshold: number): number {
     return this.storage.deleteExpiredWelcomes(maxAgeThreshold);
   }
@@ -279,6 +302,20 @@ export class Coordinator {
     consumed?: ConsumedJoinRequestRef[],
   ): JoinRequestRecord[] {
     return this.storage.fetchPendingJoinRequests(groupId, consumed);
+  }
+
+  consumePendingJoinRequests(
+    groupId: string,
+    consumed: ConsumedJoinRequestRef[],
+  ): void {
+    this.storage.consumePendingJoinRequests(groupId, consumed);
+  }
+
+  iteratePendingJoinRequests(
+    groupId: string,
+    afterSequence?: number,
+  ): Iterable<JoinRequestRecord> {
+    return this.storage.iteratePendingJoinRequests(groupId, afterSequence);
   }
 
   fetchManyPendingJoinRequests(
@@ -310,6 +347,12 @@ export class Coordinator {
 
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[] {
     return this.storage.fetchGroupMessages(input);
+  }
+
+  iterateGroupMessages(
+    input: FetchGroupMessagesInput,
+  ): Iterable<GroupMessageRecord> {
+    return this.storage.iterateGroupMessages(input);
   }
 
   fetchManyGroupMessages(

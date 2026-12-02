@@ -134,18 +134,18 @@ describe.each<StorageFixture>([
       coordinator.listAllKeyPackages().map((record) => record.keyPackageRef),
     ).toEqual([firstRecord.keyPackageRef, secondRecord.keyPackageRef]);
 
-    const sortedRefs = [
+    const firstPage = coordinator.listAllKeyPackages({ limit: 1 });
+    expect(firstPage.map((record) => record.keyPackageRef)).toEqual([
       firstRecord.keyPackageRef,
-      secondRecord.keyPackageRef,
-    ].sort();
-    expect(coordinator.listAllKeyPackages({ limit: 1 })[0]?.keyPackageRef).toBe(
-      sortedRefs[0],
-    );
+    ]);
     expect(
       coordinator
-        .listAllKeyPackages({ afterRef: sortedRefs[0], limit: 2 })
+        .listAllKeyPackages({
+          afterSequence: firstPage[0]!.sequence,
+          limit: 2,
+        })
         .map((record) => record.keyPackageRef),
-    ).toEqual([sortedRefs[1]]);
+    ).toEqual([secondRecord.keyPackageRef]);
 
     const consumedFirst = coordinator.consumeKeyPackage(stablePubkey);
     const consumedSecond = coordinator.consumeKeyPackage(secondKeyPackageRef);
@@ -154,6 +154,14 @@ describe.each<StorageFixture>([
     expect(consumedFirst?.keyPackageRef).toBe(firstRecord.keyPackageRef);
     expect(consumedSecond?.keyPackageRef).toBe(secondRecord.keyPackageRef);
     expect(consumedEmpty).toBeNull();
+
+    // The cursor remains valid after its originating row is consumed.
+    expect(
+      coordinator.listAllKeyPackages({
+        afterSequence: firstRecord.sequence,
+        limit: 2,
+      }),
+    ).toEqual([]);
   });
 
   test("keeps last-resort key packages after consume and supports explicit remove", async () => {
@@ -1475,5 +1483,180 @@ describe.each<StorageFixture>([
     expect(after).toHaveLength(1);
     expect(after[0]?.groupId).toBe("group-alpha");
     expect(after[0]?.requesterStablePubkey).toBe("alice-requester");
+  });
+});
+
+describe.each<StorageFixture>([
+  {
+    name: "in-memory",
+    createStorage: () => new InMemoryCoordinatorStorage(),
+  },
+  {
+    name: "sqlite",
+    createStorage: () => new SqliteCoordinatorStorage({ path: ":memory:" }),
+  },
+])("Coordinator storage pagination: $name", ({ createStorage }) => {
+  test("iterates key packages in insertion order past a deleted cursor", async () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+    const coordinator = createCoordinatorWithStorage(storage);
+    const actor = createActor("page-kp");
+    const published: string[] = [];
+
+    for (let index = 0; index < 3; index += 1) {
+      const member = await createMemberArtifacts(actor);
+      const ref = `${createKeyPackageRef(member.keyPackage)}-${index}`;
+      published.push(
+        coordinator.publishKeyPackage({
+          stablePubkey: actor.stablePubkey,
+          keyPackage: member.keyPackage,
+          keyPackageRef: ref,
+          publicationEvent: createSignedPublicationEvent({
+            actor,
+            keyPackage: member.keyPackage,
+          }),
+        }).keyPackageRef,
+      );
+    }
+
+    const firstPage = coordinator.listAllKeyPackages({ limit: 1 });
+    expect(firstPage.map((record) => record.keyPackageRef)).toEqual([
+      published[0],
+    ]);
+
+    // Consuming the cursor row must not skip or duplicate the next page.
+    coordinator.removeKeyPackage(firstPage[0]!.keyPackageRef);
+    const secondPage = coordinator.listAllKeyPackages({
+      afterSequence: firstPage[0]!.sequence,
+      limit: 5,
+    });
+    expect(secondPage.map((record) => record.keyPackageRef)).toEqual(
+      published.slice(1),
+    );
+
+    expect(
+      [...coordinator.iterateAllKeyPackages(firstPage[0]!.sequence)].map(
+        (record) => record.keyPackageRef,
+      ),
+    ).toEqual(published.slice(1));
+  });
+
+  test("iterates welcomes and join requests lazily past a retired cursor", async () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+    const coordinator = createCoordinatorWithStorage(storage);
+    const alice = await createMemberArtifacts(createActor("page-welcome"));
+    const bob = await createMemberArtifacts(createActor("page-welcome-bob"));
+    const carol = await createMemberArtifacts(
+      createActor("page-welcome-carol"),
+    );
+    const cipherSuite = await getTestCiphersuite();
+    let aliceState = await createGroup({
+      context: { cipherSuite, authService: unsafeTestingAuthenticationService },
+      groupId: new TextEncoder().encode("welcome-page"),
+      keyPackage: alice.keyPackage,
+      privateKeyPackage: alice.privateKeyPackage,
+    });
+
+    for (const member of [bob, carol]) {
+      const fixture = await createWelcomeForNewMember({
+        senderState: aliceState,
+        member,
+      });
+      aliceState = fixture.senderState;
+      coordinator.storeWelcome({
+        targetStablePubkey: bob.actor.stablePubkey,
+        keyPackageReference: fixture.keyPackageRefHex,
+        welcome: fixture.welcome,
+      });
+    }
+
+    const welcomes = [
+      ...coordinator.iteratePendingWelcomes(bob.actor.stablePubkey),
+    ];
+    expect(welcomes).toHaveLength(2);
+
+    // Retiring an earlier welcome leaves later cursors usable.
+    coordinator.consumePendingWelcomes(bob.actor.stablePubkey, [
+      {
+        keyPackageReference: welcomes[0]!.keyPackageReference,
+        createdAt: welcomes[0]!.createdAt,
+      },
+    ]);
+    expect([
+      ...coordinator.iteratePendingWelcomes(
+        bob.actor.stablePubkey,
+        welcomes[0]!.sequence,
+      ),
+    ]).toEqual([welcomes[1]]);
+
+    for (const requester of ["alice-requester", "bob-requester", "carol"]) {
+      coordinator.storeJoinRequest({
+        groupId: "group-page",
+        requesterStablePubkey: requester,
+        keyPackageRef: `kp-${requester}`,
+      });
+    }
+
+    const requests = [...coordinator.iteratePendingJoinRequests("group-page")];
+    expect(requests.map((record) => record.requesterStablePubkey)).toEqual([
+      "alice-requester",
+      "bob-requester",
+      "carol",
+    ]);
+
+    coordinator.consumePendingJoinRequests("group-page", [
+      {
+        requesterStablePubkey: requests[0]!.requesterStablePubkey,
+        createdAt: requests[0]!.createdAt,
+      },
+    ]);
+    expect(
+      [
+        ...coordinator.iteratePendingJoinRequests(
+          "group-page",
+          requests[0]!.sequence,
+        ),
+      ].map((record) => record.requesterStablePubkey),
+    ).toEqual(["bob-requester", "carol"]);
+
+    // A re-request keeps its insertion position so cursors stay stable.
+    coordinator.storeJoinRequest({
+      groupId: "group-page",
+      requesterStablePubkey: "carol",
+      keyPackageRef: "kp-carol-refreshed",
+    });
+    expect(
+      [
+        ...coordinator.iteratePendingJoinRequests(
+          "group-page",
+          requests[1]!.sequence,
+        ),
+      ].map((record) => record.keyPackageRef),
+    ).toEqual(["kp-carol-refreshed"]);
+  });
+
+  test("lazily iterates group messages past a cursor", () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+    const coordinator = createCoordinatorWithStorage(storage);
+
+    for (let index = 1; index <= 3; index += 1) {
+      coordinator.postGroupMessage({
+        groupId: "group-stream",
+        opaqueMessage: Uint8Array.from([index]),
+      });
+    }
+
+    const seen: number[] = [];
+    for (const record of coordinator.iterateGroupMessages({
+      groupId: "group-stream",
+      afterCursor: 1,
+    })) {
+      seen.push(record.cursor);
+      // Stopping early must not require reading the rest of the group.
+      if (record.cursor === 2) break;
+    }
+    expect(seen).toEqual([2]);
   });
 });

@@ -22,7 +22,10 @@ import {
 import { CoordinatorAdapter } from "./coordinatorMethods.ts";
 import { encodeBase64 } from "@cordn/core";
 import type { ServerLogger } from "./logger.ts";
-import { subscribeManyGroupMessagesInputSchema } from "@cordn/core";
+import {
+  MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+  subscribeManyGroupMessagesInputSchema,
+} from "@cordn/core";
 
 const TEST_ABUSE_PROTECTION = {
   rateLimit: {
@@ -228,10 +231,9 @@ describe("CoordinatorAdapter", () => {
     expect(firstPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
       "kp-ref-alice",
     );
-    expect(firstPage.structuredContent.next).toEqual({
-      cursor: "kp-ref-alice",
-      limit: 1,
-    });
+    // Cursors are opaque storage sequences, not key package refs.
+    expect(firstPage.structuredContent.next?.cursor).toMatch(/^\d+$/);
+    expect(firstPage.structuredContent.next?.limit).toBe(1);
     const secondPage = adapter.listAvailableKeyPackages({
       ...firstPage.structuredContent.next,
     });
@@ -526,6 +528,187 @@ describe("CoordinatorAdapter", () => {
     });
     expect(second.structuredContent.messages[0]?.cursor).toBe(2);
     expect(second.structuredContent.next).toBeUndefined();
+  });
+
+  test("paginates welcomes with opaque cursors and retires acks first", async () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const alice = await createMemberArtifacts(
+      createActor("alice-welcome-page"),
+    );
+    const bob = await createMemberArtifacts(createActor("bob-welcome-page"));
+    const cipherSuite = await getTestCiphersuite();
+    let aliceState = await createGroup({
+      context: { cipherSuite, authService: unsafeTestingAuthenticationService },
+      groupId: new TextEncoder().encode("group-welcome-page"),
+      keyPackage: alice.keyPackage,
+      privateKeyPackage: alice.privateKeyPackage,
+    });
+
+    const storedRefs: string[] = [];
+    for (const name of ["carol-page", "dave-page", "erin-page"]) {
+      const member = await createMemberArtifacts(createActor(name));
+      const fixture = await createWelcomeForNewMember({
+        senderState: aliceState,
+        member,
+      });
+      aliceState = fixture.senderState;
+      storedRefs.push(fixture.keyPackageRefHex);
+      adapter.storeWelcome({
+        target_pk: bob.actor.stablePubkey,
+        kp_ref: fixture.keyPackageRefHex,
+        welcome_64: encodeWelcomeAsBase64(fixture.welcome),
+      });
+    }
+
+    const legacy = adapter.fetchPendingWelcomes(
+      {},
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(legacy.structuredContent.welcomes.map((w) => w.kp_ref)).toEqual(
+      storedRefs,
+    );
+    expect(legacy.structuredContent.next).toBeUndefined();
+
+    const first = adapter.fetchPendingWelcomes(
+      { limit: 2 },
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(first.structuredContent.welcomes).toHaveLength(2);
+    expect(first.structuredContent.next?.cursor).toMatch(/^\d+$/);
+
+    // Ack the first page while fetching it: retirement must not skip records.
+    const second = adapter.fetchPendingWelcomes(
+      {
+        ...first.structuredContent.next!,
+        consumed: first.structuredContent.welcomes.map((welcome) => ({
+          kp_ref: welcome.kp_ref,
+          at: welcome.at,
+        })),
+      },
+      createExtra(bob.actor.stablePubkey),
+    );
+    expect(second.structuredContent.welcomes.map((w) => w.kp_ref)).toEqual([
+      storedRefs[2],
+    ]);
+    expect(second.structuredContent.next).toBeUndefined();
+    expect(
+      adapter
+        .fetchPendingWelcomes({}, createExtra(bob.actor.stablePubkey))
+        .structuredContent.welcomes.map((w) => w.kp_ref),
+    ).toEqual([storedRefs[2]]);
+  });
+
+  test("paginates join requests across groups with independent cursors", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    for (const [gid, count] of [
+      ["join-alpha", 3],
+      ["join-beta", 2],
+    ] as const) {
+      for (let index = 0; index < count; index += 1) {
+        coordinator.storeJoinRequest({
+          groupId: gid,
+          requesterStablePubkey: `${gid}-${index}`,
+          keyPackageRef: `kp-${gid}-${index}`,
+        });
+      }
+    }
+
+    const legacy = adapter.fetchManyPendingJoinRequests({
+      groups: [{ gid: "join-alpha" }, { gid: "join-beta" }],
+    });
+    expect(legacy.structuredContent.requests).toHaveLength(5);
+    expect(legacy.structuredContent.next).toBeUndefined();
+
+    const first = adapter.fetchManyPendingJoinRequests({
+      groups: [
+        { gid: "join-alpha" },
+        { gid: "join-beta" },
+        { gid: "join-empty" },
+      ],
+      limit: 2,
+    });
+    expect(
+      first.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([
+      ["join-alpha", "join-alpha-0"],
+      ["join-alpha", "join-alpha-1"],
+    ]);
+    expect(
+      first.structuredContent.next?.groups.map((group) => group.gid),
+    ).toEqual(["join-alpha", "join-beta", "join-empty"]);
+
+    const second = adapter.fetchManyPendingJoinRequests({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([
+      ["join-alpha", "join-alpha-2"],
+      ["join-beta", "join-beta-0"],
+    ]);
+
+    const third = adapter.fetchManyPendingJoinRequests({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.requests.map((request) => [
+        request.gid,
+        request.pk,
+      ]),
+    ).toEqual([["join-beta", "join-beta-1"]]);
+    expect(third.structuredContent.next).toBeUndefined();
+  });
+
+  test("rejects malformed pagination cursors and unrequested acks", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const extra = createExtra("bob-page-guard");
+
+    expect(() =>
+      adapter.listAvailableKeyPackages({ limit: 2, cursor: "not-a-cursor" }),
+    ).toThrow("Invalid pagination cursor");
+    expect(() =>
+      adapter.fetchPendingWelcomes({ limit: 2, cursor: "1.5" }, extra),
+    ).toThrow("Invalid pagination cursor");
+    expect(() =>
+      adapter.fetchManyPendingJoinRequests({
+        groups: [{ gid: "guarded" }],
+        limit: 2,
+        consumed: [{ gid: "other-group", pk: "pk", at: 1 }],
+      }),
+    ).toThrow("Consumed join request belongs to an unrequested group");
+  });
+
+  test("enforces the decoded MLS payload ceiling exactly", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    const atLimit = encodeBase64(
+      Uint8Array.from({ length: MAX_COORDINATOR_MLS_PAYLOAD_BYTES }, () => 7),
+    );
+
+    expect(
+      adapter.postGroupMessage({ gid: "payload-limit", msg_64: atLimit })
+        .structuredContent.cursor,
+    ).toBe(1);
+    expect(() =>
+      adapter.postGroupMessage({
+        gid: "payload-limit",
+        msg_64: encodeBase64(
+          Uint8Array.from(
+            { length: MAX_COORDINATOR_MLS_PAYLOAD_BYTES + 1 },
+            () => 7,
+          ),
+        ),
+      }),
+    ).toThrow("Invalid msg_64");
   });
 
   test("round-trips welcome after cursor hint through store/fetch contract", async () => {
