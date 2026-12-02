@@ -63,16 +63,23 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     return this.keyPackagesByIdentity.get(stablePubkey) ?? [];
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    return [...this.iterateAllKeyPackages()];
+  listAllKeyPackages(
+    stablePubkeys?: readonly string[],
+  ): PublishedKeyPackageRecord[] {
+    return [...this.iterateAllKeyPackages(undefined, undefined, stablePubkeys)];
   }
 
   *iterateAllKeyPackages(
     afterSequence = 0,
     beforeSequence = Number.POSITIVE_INFINITY,
+    stablePubkeys?: readonly string[],
   ): Iterable<PublishedKeyPackageRecord> {
+    const identities = stablePubkeys && new Set(stablePubkeys);
     const records: PublishedKeyPackageRecord[] = [];
-    for (const keyPackages of this.keyPackagesByIdentity.values()) {
+    for (const [identity, keyPackages] of this.keyPackagesByIdentity) {
+      if (identities && !identities.has(identity)) {
+        continue;
+      }
       records.push(...keyPackages);
     }
     records.sort((a, b) => a.sequence! - b.sequence!);

@@ -86,10 +86,6 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [string],
     KeyPackageRow
   >;
-  private readonly listAllKeyPackagesStatement: Database.Statement<
-    [],
-    KeyPackageRow
-  >;
   private readonly iterateAllKeyPackagesStatement: Database.Statement<
     [number, number],
     KeyPackageRow
@@ -370,14 +366,6 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
       FROM key_packages
       WHERE stable_pubkey = ?
-      ORDER BY id ASC
-    `);
-    this.listAllKeyPackagesStatement = this.database.prepare<
-      [],
-      KeyPackageRow
-    >(`
-      SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
-      FROM key_packages
       ORDER BY id ASC
     `);
     this.iterateAllKeyPackagesStatement = this.database.prepare<
@@ -771,16 +759,41 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     return rows.map((row) => this.mapKeyPackageRow(row));
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    return this.listAllKeyPackagesStatement
-      .all()
-      .map((row) => this.mapKeyPackageRow(row));
+  listAllKeyPackages(
+    stablePubkeys?: readonly string[],
+  ): PublishedKeyPackageRecord[] {
+    return [...this.iterateAllKeyPackages(undefined, undefined, stablePubkeys)];
   }
 
   *iterateAllKeyPackages(
     afterSequence = 0,
     beforeSequence = Number.MAX_SAFE_INTEGER,
+    stablePubkeys?: readonly string[],
   ): Iterable<PublishedKeyPackageRecord> {
+    if (stablePubkeys !== undefined) {
+      if (stablePubkeys.length === 0) {
+        return;
+      }
+      // The identity filter is a set of caller-supplied keys, so the IN list
+      // is parameterized per request rather than pinned in a prepared
+      // statement.
+      const placeholders = stablePubkeys.map(() => "?").join(", ");
+      const statement = this.database.prepare<unknown[], KeyPackageRow>(`
+        SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
+        FROM key_packages
+        WHERE id > ? AND id < ? AND stable_pubkey IN (${placeholders})
+        ORDER BY id ASC
+      `);
+      for (const row of statement.iterate(
+        afterSequence,
+        beforeSequence,
+        ...stablePubkeys,
+      )) {
+        yield this.mapKeyPackageRow(row);
+      }
+      return;
+    }
+
     for (const row of this.iterateAllKeyPackagesStatement.iterate(
       afterSequence,
       beforeSequence,

@@ -22,7 +22,7 @@ gen-kp [alias] [--coordinator <pubkey>] [--last-resort] [--local-only]
 publish-kp <alias> [--coordinator <pubkey>]
 key-packages | kps
 delete-kp <aliasOrKeyPackageRef> [--local-only] [--coordinator <pubkey>]
-available-kps [--coordinator <pubkey>]
+available-kps [pubkeyOrNpub...] [--coordinator <pubkey>]
 create-group <alias> [keyPackageAlias] [--coordinator <pubkey>] [--name <value>] [--description <value>] [--icon <value>] [--image-url <value>] [--admin <hex>]... [--watch]
 update-group-metadata <groupAlias> --name <value> [--description <value>] [--icon <value>] [--image-url <value>] [--admin <hex>]...
 set-metadata <groupAlias> --name <value> [--description <value>] [--icon <value>] [--image-url <value>] [--admin <hex>]...

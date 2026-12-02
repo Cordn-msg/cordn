@@ -18,6 +18,7 @@ import {
   isLastResortKeyPackage,
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+  normalizePubkeyReference,
 } from "@cordn/core";
 import type {
   GroupMessageRecord,
@@ -165,6 +166,18 @@ async function verifyPublishedKeyPackageBinding(params: {
   }
 
   return stablePubkey;
+}
+
+/** Canonicalize the caller's search identities so every continuation keeps
+ *  the same filter in the form the coordinator indexes. */
+function normalizeSearchPubkeys(
+  search: readonly string[] | undefined,
+): string[] | undefined {
+  if (search === undefined) {
+    return undefined;
+  }
+
+  return [...new Set(search.map((value) => normalizePubkeyReference(value)))];
 }
 
 function mapAvailableKeyPackage(record: {
@@ -540,13 +553,15 @@ export class CoordinatorAdapter {
   listAvailableKeyPackages(
     input: z.infer<typeof listAvailableKeyPackagesInputSchema>,
   ) {
+    const search = normalizeSearchPubkeys(input.search);
+
     // no extra available here; enforced in registration wrapper
     if (input.limit === undefined) {
       return {
         content: [],
         structuredContent: {
           keyPackages: this.coordinator
-            .listAllKeyPackages()
+            .listAllKeyPackages(search)
             .map(mapAvailableKeyPackage),
         },
       };
@@ -565,6 +580,7 @@ export class CoordinatorAdapter {
       this.coordinator.iterateAllKeyPackages(
         cursor.afterSequence,
         cursor.beforeSequence,
+        search,
       ),
       mapAvailableKeyPackage,
     );
@@ -576,6 +592,7 @@ export class CoordinatorAdapter {
         ...(result.hasMore && result.last
           ? {
               next: {
+                ...(search ? { search } : {}),
                 cursor: encodeStorageRecordCursor(
                   result.last,
                   cursor.beforeSequence,
@@ -1076,7 +1093,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.listAvailableKeyPackages,
     {
       description:
-        "List available MLS key packages. Pass limit for a bounded page and follow next until absent; omitting limit returns the legacy complete list.",
+        "List available MLS key packages. Pass search with hex pubkeys or npubs to return only those identities, and limit for a bounded page followed by next until absent; omitting limit returns the legacy complete list.",
       inputSchema: listAvailableKeyPackagesInputSchema,
       outputSchema: listAvailableKeyPackagesOutputSchema,
     },

@@ -195,15 +195,22 @@ export class Coordinator {
     return this.storage.listKeyPackagesForIdentity(stablePubkey);
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    return this.storage.listAllKeyPackages();
+  listAllKeyPackages(
+    stablePubkeys?: readonly string[],
+  ): PublishedKeyPackageRecord[] {
+    return this.storage.listAllKeyPackages(stablePubkeys);
   }
 
   iterateAllKeyPackages(
     afterSequence?: number,
     beforeSequence?: number,
+    stablePubkeys?: readonly string[],
   ): Iterable<PublishedKeyPackageRecord> {
-    return this.storage.iterateAllKeyPackages(afterSequence, beforeSequence);
+    return this.storage.iterateAllKeyPackages(
+      afterSequence,
+      beforeSequence,
+      stablePubkeys,
+    );
   }
 
   getLastKeyPackageSequence(): number {

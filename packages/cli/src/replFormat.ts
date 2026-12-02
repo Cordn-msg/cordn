@@ -209,7 +209,7 @@ export const REPL_COMMAND_HELP = [
   },
   {
     names: ["available-kps"],
-    usage: "available-kps [--coordinator <pubkey>]",
+    usage: "available-kps [pubkeyOrNpub...] [--coordinator <pubkey>]",
   },
   {
     names: ["create-group"],

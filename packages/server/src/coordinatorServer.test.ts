@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { finalizeEvent } from "nostr-tools/pure";
+import { bech32 } from "@scure/base";
 import {
   createGroup,
   encode,
@@ -255,6 +256,105 @@ describe("CoordinatorAdapter", () => {
     expect(consumed.structuredContent.keyPackage?.pk).toBe(
       alice.actor.stablePubkey,
     );
+  });
+
+  test("searches key packages by hex pubkey or npub across pages", async () => {
+    const coordinator = new Coordinator();
+    const alice = await createMemberArtifacts(createActor("alice-search"));
+    // A second key package for the same identity.
+    const aliceNext = await createMemberArtifacts(alice.actor);
+    const bob = await createMemberArtifacts(createActor("bob-search"));
+    const aliceEvent = createPublicationEvent({
+      pubkey: alice.actor.stablePubkey,
+      secretKey: alice.actor.secretKey,
+      keyPackageBase64: encodeBase64(
+        encode(keyPackageEncoder, alice.keyPackage),
+      ),
+    });
+    const bobEvent = createPublicationEvent({
+      pubkey: bob.actor.stablePubkey,
+      secretKey: bob.actor.secretKey,
+      keyPackageBase64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+    });
+    const adapter = new CoordinatorAdapter(coordinator, (requestEventId) => {
+      if (requestEventId === aliceEvent.id) {
+        return aliceEvent;
+      }
+
+      if (requestEventId === bobEvent.id) {
+        return bobEvent;
+      }
+
+      return null;
+    });
+
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-alice-search-1",
+        kp_64: encodeBase64(encode(keyPackageEncoder, alice.keyPackage)),
+      },
+      createExtra(alice.actor.stablePubkey, aliceEvent.id),
+    );
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-bob-search",
+        kp_64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+      },
+      createExtra(bob.actor.stablePubkey, bobEvent.id),
+    );
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-alice-search-2",
+        kp_64: encodeBase64(encode(keyPackageEncoder, aliceNext.keyPackage)),
+      },
+      createExtra(alice.actor.stablePubkey, aliceEvent.id),
+    );
+
+    const npub = bech32.encode(
+      "npub",
+      bech32.toWords(Buffer.from(bob.actor.stablePubkey, "hex")),
+      5000,
+    );
+
+    expect(
+      adapter
+        .listAvailableKeyPackages({
+          search: [bob.actor.stablePubkey.toUpperCase()],
+        })
+        .structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-bob-search"]);
+    expect(
+      adapter.listAvailableKeyPackages({ search: [npub] }).structuredContent
+        .keyPackages,
+    ).toMatchObject([{ pk: bob.actor.stablePubkey }]);
+    expect(
+      adapter.listAvailableKeyPackages({ search: ["0".repeat(64)] })
+        .structuredContent.keyPackages,
+    ).toEqual([]);
+
+    const firstPage = adapter.listAvailableKeyPackages({
+      search: [alice.actor.stablePubkey, bob.actor.stablePubkey],
+      limit: 2,
+    });
+    expect(
+      firstPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-alice-search-1", "kp-bob-search"]);
+    expect(firstPage.structuredContent.next?.search).toEqual([
+      alice.actor.stablePubkey,
+      bob.actor.stablePubkey,
+    ]);
+
+    const secondPage = adapter.listAvailableKeyPackages({
+      ...firstPage.structuredContent.next,
+    });
+    expect(
+      secondPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-alice-search-2"]);
+    expect(secondPage.structuredContent.next).toBeUndefined();
+
+    expect(() =>
+      adapter.listAvailableKeyPackages({ search: ["npub1invalid"] }),
+    ).toThrow("Invalid pubkey");
   });
 
   test("removes only caller-owned key packages", async () => {

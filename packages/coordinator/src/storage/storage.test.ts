@@ -1559,6 +1559,66 @@ describe.each<StorageFixture>([
     ).toEqual(published.slice(1));
   });
 
+  test("filters key packages by identity within cursor bounds", async () => {
+    const storage = createStorage();
+    closers.add(() => storage.close?.());
+    const coordinator = createCoordinatorWithStorage(storage);
+    const alice = createActor("search-kp-alice");
+    const bob = createActor("search-kp-bob");
+    const published: string[] = [];
+
+    // Interleave identities so a filtered read cannot rely on adjacency.
+    for (let index = 0; index < 3; index += 1) {
+      for (const actor of [alice, bob]) {
+        const member = await createMemberArtifacts(actor);
+        const ref = await createKeyPackageRef(member.keyPackage);
+        published.push(
+          coordinator.publishKeyPackage({
+            stablePubkey: actor.stablePubkey,
+            keyPackage: member.keyPackage,
+            keyPackageRef: `${ref}-${index}`,
+            publicationEvent: createSignedPublicationEvent({
+              actor,
+              keyPackage: member.keyPackage,
+            }),
+          }).keyPackageRef,
+        );
+      }
+    }
+
+    const aliceRefs = coordinator
+      .listAllKeyPackages([alice.stablePubkey])
+      .map((record) => record.keyPackageRef);
+    expect(aliceRefs).toEqual(published.filter((_, index) => index % 2 === 0));
+    expect(
+      coordinator
+        .listAllKeyPackages([alice.stablePubkey, bob.stablePubkey])
+        .map((record) => record.keyPackageRef),
+    ).toEqual(published);
+    expect(coordinator.listAllKeyPackages(["0".repeat(64)])).toEqual([]);
+
+    const all = [...coordinator.iterateAllKeyPackages()];
+    expect(
+      [
+        ...coordinator.iterateAllKeyPackages(
+          all[0]!.sequence,
+          all[3]!.sequence,
+          [alice.stablePubkey],
+        ),
+      ].map((record) => record.keyPackageRef),
+    ).toEqual([aliceRefs[1]]);
+
+    // Removing the cursor row must not shift the filtered window.
+    coordinator.removeKeyPackage(all[0]!.keyPackageRef);
+    expect(
+      [
+        ...coordinator.iterateAllKeyPackages(all[0]!.sequence, undefined, [
+          alice.stablePubkey,
+        ]),
+      ].map((record) => record.keyPackageRef),
+    ).toEqual(aliceRefs.slice(1));
+  });
+
   test("iterates welcomes and join requests lazily past a retired cursor", async () => {
     const storage = createStorage();
     closers.add(() => storage.close?.());

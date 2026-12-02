@@ -300,6 +300,30 @@ describe("executeReplCommand", () => {
 
     expect(listAvailableKeyPackageSummaries).toHaveBeenCalledWith(
       "a".repeat(64),
+      undefined,
+    );
+  });
+
+  test("passes search identities to available-kps", async () => {
+    const output = new PassThrough();
+    const listAvailableKeyPackageSummaries = vi.fn().mockResolvedValue([]);
+    const session = {
+      listAvailableKeyPackageSummaries,
+    } as never;
+    const npub = `npub1${"q".repeat(52)}`;
+
+    await executeReplCommand(
+      "available-kps",
+      [npub, "a".repeat(64), "--coordinator", "b".repeat(64)],
+      {
+        session,
+        output,
+      },
+    );
+
+    expect(listAvailableKeyPackageSummaries).toHaveBeenCalledWith(
+      "b".repeat(64),
+      [npub, "a".repeat(64)],
     );
   });
 

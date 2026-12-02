@@ -62,10 +62,13 @@ export interface CoordinatorStorage {
     record: PublishedKeyPackageRecord,
   ): PublishedKeyPackageRecord;
   listKeyPackagesForIdentity(stablePubkey: string): PublishedKeyPackageRecord[];
-  listAllKeyPackages(): PublishedKeyPackageRecord[];
+  listAllKeyPackages(
+    stablePubkeys?: readonly string[],
+  ): PublishedKeyPackageRecord[];
   iterateAllKeyPackages(
     afterSequence?: number,
     beforeSequence?: number,
+    stablePubkeys?: readonly string[],
   ): Iterable<PublishedKeyPackageRecord>;
   getLastKeyPackageSequence(): number;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;

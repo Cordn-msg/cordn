@@ -830,18 +830,23 @@ export class CliSession {
 
   async listAvailableKeyPackages(
     coordinatorKey?: string,
+    search?: string[],
   ): Promise<ContractAvailableKeyPackage[]> {
     const result: ListAvailableKeyPackagesOutput =
       await this.getCoordinatorClient(coordinatorKey).ListAvailableKeyPackages(
-        {},
+        search === undefined ? {} : { search },
       );
     return result.keyPackages;
   }
 
   async listAvailableKeyPackageSummaries(
     coordinatorKey?: string,
+    search?: string[],
   ): Promise<KeyPackageSummary[]> {
-    const keyPackages = await this.listAvailableKeyPackages(coordinatorKey);
+    const keyPackages = await this.listAvailableKeyPackages(
+      coordinatorKey,
+      search,
+    );
     return keyPackages.map((entry) => ({
       stablePubkey: entry.pk,
       keyPackageRef: entry.kp_ref,
