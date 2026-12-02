@@ -13,8 +13,10 @@ budget, and a self-contained `next` continuation that clients echo back.
 Omitting `limit` keeps the legacy complete response, so existing callers see no
 change. Cursors are opaque coordinator insertion sequences (numeric
 `(gid, after)` for messages), which keeps a page correct when the record behind
-an earlier cursor was consumed, removed, or retired. An individually oversized
-MLS record is returned alone rather than split or skipped.
+an earlier cursor was consumed, removed, or retired. Every continuation retains
+the first page's high-water bound, so concurrent writes cannot make catch-up
+unbounded. An individually oversized MLS record is returned alone rather than
+split or skipped.
 
 Storage gained lazy keyset reads in both backends, so a bounded page no longer
 materializes the rest of the queue. `consumed` acks are still retired before the

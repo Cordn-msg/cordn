@@ -232,8 +232,15 @@ describe("CoordinatorAdapter", () => {
       "kp-ref-alice",
     );
     // Cursors are opaque storage sequences, not key package refs.
-    expect(firstPage.structuredContent.next?.cursor).toMatch(/^\d+$/);
+    expect(firstPage.structuredContent.next?.cursor).toMatch(/^\d+:\d+$/);
     expect(firstPage.structuredContent.next?.limit).toBe(1);
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-ref-bob-later",
+        kp_64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+      },
+      createExtra(bob.actor.stablePubkey, bobEvent.id),
+    );
     const secondPage = adapter.listAvailableKeyPackages({
       ...firstPage.structuredContent.next,
     });
@@ -473,6 +480,14 @@ describe("CoordinatorAdapter", () => {
       ["alpha", 2],
     ]);
 
+    adapter.postGroupMessage({
+      gid: "alpha",
+      msg_64: encodeBase64(Uint8Array.from([4])),
+    });
+    adapter.postGroupMessage({
+      gid: "beta",
+      msg_64: encodeBase64(Uint8Array.from([3])),
+    });
     const second = adapter.fetchManyGroupMessages({
       ...first.structuredContent.next!,
     });
@@ -500,7 +515,7 @@ describe("CoordinatorAdapter", () => {
     const legacy = adapter.fetchManyGroupMessages({
       groups: [{ gid: "alpha" }, { gid: "beta" }, { gid: "empty" }],
     });
-    expect(legacy.structuredContent.messages).toHaveLength(5);
+    expect(legacy.structuredContent.messages).toHaveLength(7);
     expect(legacy.structuredContent.next).toBeUndefined();
   });
 
@@ -575,17 +590,34 @@ describe("CoordinatorAdapter", () => {
       createExtra(bob.actor.stablePubkey),
     );
     expect(first.structuredContent.welcomes).toHaveLength(2);
-    expect(first.structuredContent.next?.cursor).toMatch(/^\d+$/);
+    expect(first.structuredContent.next?.cursor).toMatch(/^\d+:\d+$/);
 
-    // Ack the first page while fetching it: retirement must not skip records.
-    const second = adapter.fetchPendingWelcomes(
+    const lateMember = await createMemberArtifacts(createActor("frank-page"));
+    const lateFixture = await createWelcomeForNewMember({
+      senderState: aliceState,
+      member: lateMember,
+    });
+    aliceState = lateFixture.senderState;
+    storedRefs.push(lateFixture.keyPackageRefHex);
+    adapter.storeWelcome({
+      target_pk: bob.actor.stablePubkey,
+      kp_ref: lateFixture.keyPackageRefHex,
+      welcome_64: encodeWelcomeAsBase64(lateFixture.welcome),
+    });
+
+    // A separate drain call retires the first page; its cursor remains valid.
+    adapter.fetchPendingWelcomes(
       {
-        ...first.structuredContent.next!,
         consumed: first.structuredContent.welcomes.map((welcome) => ({
           kp_ref: welcome.kp_ref,
           at: welcome.at,
         })),
+        limit: 1,
       },
+      createExtra(bob.actor.stablePubkey),
+    );
+    const second = adapter.fetchPendingWelcomes(
+      { ...first.structuredContent.next! },
       createExtra(bob.actor.stablePubkey),
     );
     expect(second.structuredContent.welcomes.map((w) => w.kp_ref)).toEqual([
@@ -596,7 +628,7 @@ describe("CoordinatorAdapter", () => {
       adapter
         .fetchPendingWelcomes({}, createExtra(bob.actor.stablePubkey))
         .structuredContent.welcomes.map((w) => w.kp_ref),
-    ).toEqual([storedRefs[2]]);
+    ).toEqual(storedRefs.slice(2));
   });
 
   test("paginates join requests across groups with independent cursors", () => {
@@ -642,6 +674,13 @@ describe("CoordinatorAdapter", () => {
       first.structuredContent.next?.groups.map((group) => group.gid),
     ).toEqual(["join-alpha", "join-beta", "join-empty"]);
 
+    for (const gid of ["join-alpha", "join-beta"]) {
+      coordinator.storeJoinRequest({
+        groupId: gid,
+        requesterStablePubkey: `${gid}-later`,
+        keyPackageRef: `kp-${gid}-later`,
+      });
+    }
     const second = adapter.fetchManyPendingJoinRequests({
       ...first.structuredContent.next!,
     });

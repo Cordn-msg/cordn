@@ -7,7 +7,7 @@ import type {
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
-  ListAllKeyPackagesOptions,
+  IterateGroupMessagesInput,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -63,31 +63,13 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     return this.keyPackagesByIdentity.get(stablePubkey) ?? [];
   }
 
-  listAllKeyPackages(
-    options?: ListAllKeyPackagesOptions,
-  ): PublishedKeyPackageRecord[] {
-    const records: PublishedKeyPackageRecord[] = [];
-
-    for (const keyPackages of this.keyPackagesByIdentity.values()) {
-      for (let index = 0; index < keyPackages.length; index += 1) {
-        records.push(keyPackages[index]!);
-      }
-    }
-
-    if (!options) return records;
-
-    return records
-      .filter(
-        (record) =>
-          options.afterSequence === undefined ||
-          record.sequence! > options.afterSequence,
-      )
-      .sort((a, b) => a.sequence! - b.sequence!)
-      .slice(0, options.limit);
+  listAllKeyPackages(): PublishedKeyPackageRecord[] {
+    return [...this.iterateAllKeyPackages()];
   }
 
   *iterateAllKeyPackages(
     afterSequence = 0,
+    beforeSequence = Number.POSITIVE_INFINITY,
   ): Iterable<PublishedKeyPackageRecord> {
     const records: PublishedKeyPackageRecord[] = [];
     for (const keyPackages of this.keyPackagesByIdentity.values()) {
@@ -95,8 +77,21 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     }
     records.sort((a, b) => a.sequence! - b.sequence!);
     for (const record of records) {
-      if (record.sequence! > afterSequence) yield record;
+      if (
+        record.sequence! > afterSequence &&
+        record.sequence! < beforeSequence
+      ) {
+        yield record;
+      }
     }
+  }
+
+  getLastKeyPackageSequence(): number {
+    let sequence = 0;
+    for (const records of this.keyPackagesByIdentity.values()) {
+      sequence = Math.max(sequence, records.at(-1)?.sequence ?? 0);
+    }
+    return sequence;
   }
 
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null {
@@ -156,12 +151,15 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
   ): void {
     if (consumed.length === 0) return;
     const records = this.welcomesByIdentity.get(targetStablePubkey) ?? [];
+    const consumedKeys = new Set(
+      consumed.map((item) =>
+        JSON.stringify([item.keyPackageReference, item.createdAt]),
+      ),
+    );
     const remaining = records.filter(
       (record) =>
-        !consumed.some(
-          (item) =>
-            item.keyPackageReference === record.keyPackageReference &&
-            item.createdAt === record.createdAt,
+        !consumedKeys.has(
+          JSON.stringify([record.keyPackageReference, record.createdAt]),
         ),
     );
     if (remaining.length === 0) {
@@ -174,11 +172,23 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
   *iteratePendingWelcomes(
     targetStablePubkey: string,
     afterSequence = 0,
+    beforeSequence = Number.POSITIVE_INFINITY,
   ): Iterable<WelcomeQueueRecord> {
     for (const record of this.welcomesByIdentity.get(targetStablePubkey) ??
       []) {
-      if (record.sequence! > afterSequence) yield record;
+      if (
+        record.sequence! > afterSequence &&
+        record.sequence! < beforeSequence
+      ) {
+        yield record;
+      }
     }
+  }
+
+  getLastWelcomeSequence(targetStablePubkey: string): number {
+    return (
+      this.welcomesByIdentity.get(targetStablePubkey)?.at(-1)?.sequence ?? 0
+    );
   }
 
   deleteExpiredWelcomes(maxAgeThreshold: number): number {
@@ -248,12 +258,15 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
   ): void {
     if (consumed.length === 0) return;
     const records = this.joinRequestsByGroup.get(groupId) ?? [];
+    const consumedKeys = new Set(
+      consumed.map((item) =>
+        JSON.stringify([item.requesterStablePubkey, item.createdAt]),
+      ),
+    );
     const remaining = records.filter(
       (record) =>
-        !consumed.some(
-          (item) =>
-            item.requesterStablePubkey === record.requesterStablePubkey &&
-            item.createdAt === record.createdAt,
+        !consumedKeys.has(
+          JSON.stringify([record.requesterStablePubkey, record.createdAt]),
         ),
     );
     if (remaining.length === 0) {
@@ -266,10 +279,20 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
   *iteratePendingJoinRequests(
     groupId: string,
     afterSequence = 0,
+    beforeSequence = Number.POSITIVE_INFINITY,
   ): Iterable<JoinRequestRecord> {
     for (const record of this.joinRequestsByGroup.get(groupId) ?? []) {
-      if (record.sequence! > afterSequence) yield record;
+      if (
+        record.sequence! > afterSequence &&
+        record.sequence! < beforeSequence
+      ) {
+        yield record;
+      }
     }
+  }
+
+  getLastJoinRequestSequence(groupId: string): number {
+    return this.joinRequestsByGroup.get(groupId)?.at(-1)?.sequence ?? 0;
   }
 
   fetchManyPendingJoinRequests(
@@ -339,10 +362,15 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
   }
 
   *iterateGroupMessages(
-    input: FetchGroupMessagesInput,
+    input: IterateGroupMessagesInput,
   ): Iterable<GroupMessageRecord> {
     for (const record of this.groups.get(input.groupId)?.messages ?? []) {
-      if (record.cursor > (input.afterCursor ?? 0)) yield record;
+      if (
+        record.cursor > (input.afterCursor ?? 0) &&
+        record.cursor < (input.beforeCursor ?? Number.POSITIVE_INFINITY)
+      ) {
+        yield record;
+      }
     }
   }
 

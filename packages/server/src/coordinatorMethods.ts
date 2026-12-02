@@ -271,24 +271,54 @@ function createPageCollector<R>(limit: number) {
   };
 }
 
-function decodeStorageCursor(cursor: string | undefined): number | undefined {
-  if (cursor === undefined) return undefined;
-  const sequence = Number(cursor);
+interface StoragePageCursor {
+  afterSequence: number;
+  beforeSequence: number;
+}
+
+function decodeStorageCursor(
+  cursor: string | undefined,
+  initialBeforeSequence?: number,
+): StoragePageCursor {
+  if (cursor === undefined) {
+    if (initialBeforeSequence === undefined) {
+      throw new Error("Missing pagination snapshot");
+    }
+    return { afterSequence: 0, beforeSequence: initialBeforeSequence };
+  }
+
+  const parts = cursor.split(":");
+  const afterSequence = Number(parts[0]);
+  const beforeSequence = Number(parts[1]);
   if (
-    !Number.isSafeInteger(sequence) ||
-    sequence <= 0 ||
-    String(sequence) !== cursor
+    parts.length !== 2 ||
+    !Number.isSafeInteger(afterSequence) ||
+    !Number.isSafeInteger(beforeSequence) ||
+    afterSequence < 0 ||
+    beforeSequence <= 0 ||
+    String(afterSequence) !== parts[0] ||
+    String(beforeSequence) !== parts[1]
   ) {
     throw new Error("Invalid pagination cursor");
   }
-  return sequence;
+  return { afterSequence, beforeSequence };
 }
 
-function encodeStorageCursor(record: { sequence?: number }): string {
+function encodeStorageCursor(
+  afterSequence: number,
+  beforeSequence: number,
+): string {
+  return `${afterSequence}:${beforeSequence}`;
+}
+
+function encodeStorageRecordCursor(
+  record: { sequence?: number },
+  beforeSequence: number,
+): string {
   if (record.sequence === undefined) {
     throw new Error("Storage record is missing its pagination sequence");
   }
-  return String(record.sequence);
+  return encodeStorageCursor(record.sequence, beforeSequence);
 }
 
 function encodeWireMessage(record: GroupMessageRecord): string {
@@ -525,8 +555,17 @@ export class CoordinatorAdapter {
     const page = createPageCollector<ReturnType<typeof mapAvailableKeyPackage>>(
       input.limit,
     );
+    const cursor = decodeStorageCursor(
+      input.cursor,
+      input.cursor === undefined
+        ? this.coordinator.getLastKeyPackageSequence() + 1
+        : undefined,
+    );
     const result = page.collect(
-      this.coordinator.iterateAllKeyPackages(decodeStorageCursor(input.cursor)),
+      this.coordinator.iterateAllKeyPackages(
+        cursor.afterSequence,
+        cursor.beforeSequence,
+      ),
       mapAvailableKeyPackage,
     );
 
@@ -537,7 +576,10 @@ export class CoordinatorAdapter {
         ...(result.hasMore && result.last
           ? {
               next: {
-                cursor: encodeStorageCursor(result.last),
+                cursor: encodeStorageRecordCursor(
+                  result.last,
+                  cursor.beforeSequence,
+                ),
                 limit: input.limit,
               },
             }
@@ -604,10 +646,17 @@ export class CoordinatorAdapter {
     const page = createPageCollector<ReturnType<typeof mapPendingWelcome>>(
       input.limit,
     );
+    const cursor = decodeStorageCursor(
+      input.cursor,
+      input.cursor === undefined
+        ? this.coordinator.getLastWelcomeSequence(targetStablePubkey) + 1
+        : undefined,
+    );
     const result = page.collect(
       this.coordinator.iteratePendingWelcomes(
         targetStablePubkey,
-        decodeStorageCursor(input.cursor),
+        cursor.afterSequence,
+        cursor.beforeSequence,
       ),
       mapPendingWelcome,
     );
@@ -618,7 +667,10 @@ export class CoordinatorAdapter {
         ...(result.hasMore && result.last
           ? {
               next: {
-                cursor: encodeStorageCursor(result.last),
+                cursor: encodeStorageRecordCursor(
+                  result.last,
+                  cursor.beforeSequence,
+                ),
                 limit: input.limit,
               },
             }
@@ -724,16 +776,33 @@ export class CoordinatorAdapter {
     >["groups"] = [];
     let stopped = false;
 
-    for (const group of input.groups) {
+    const groups = input.groups.map((group) => ({
+      gid: group.gid,
+      ...decodeStorageCursor(
+        group.cursor,
+        group.cursor === undefined
+          ? this.coordinator.getLastJoinRequestSequence(group.gid) + 1
+          : undefined,
+      ),
+    }));
+
+    for (const group of groups) {
       if (stopped || page.items.length >= input.limit) {
         stopped = true;
-        nextGroups.push(group);
+        nextGroups.push({
+          gid: group.gid,
+          cursor: encodeStorageCursor(
+            group.afterSequence,
+            group.beforeSequence,
+          ),
+        });
         continue;
       }
       const result = page.collect(
         this.coordinator.iteratePendingJoinRequests(
           group.gid,
-          decodeStorageCursor(group.cursor),
+          group.afterSequence,
+          group.beforeSequence,
         ),
         mapPendingJoinRequest,
       );
@@ -741,7 +810,7 @@ export class CoordinatorAdapter {
         stopped = true;
         nextGroups.push({
           gid: group.gid,
-          cursor: encodeStorageCursor(result.last!),
+          cursor: encodeStorageRecordCursor(result.last!, group.beforeSequence),
         });
       }
     }
@@ -802,7 +871,15 @@ export class CoordinatorAdapter {
     >["groups"] = [];
     let stopped = false;
 
-    for (const group of input.groups) {
+    const groups = input.groups.map((group) => ({
+      ...group,
+      before:
+        group.before ??
+        (this.coordinator.getGroupRouting(group.gid)?.lastMessageCursor ?? 0) +
+          1,
+    }));
+
+    for (const group of groups) {
       if (stopped || page.items.length >= input.limit) {
         stopped = true;
         nextGroups.push(group);
@@ -813,6 +890,7 @@ export class CoordinatorAdapter {
         this.coordinator.iterateGroupMessages({
           groupId: group.gid,
           afterCursor: group.after,
+          beforeCursor: group.before,
         }),
         mapGroupMessage,
       );

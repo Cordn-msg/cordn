@@ -44,9 +44,6 @@ const identifierSchema = z
   .min(1)
   .max(MAX_COORDINATOR_IDENTIFIER_CHARS);
 const cursorSchema = z.string().min(1).max(64);
-const consumedSchema = z
-  .array(z.unknown())
-  .max(MAX_COORDINATOR_ACKS_PER_REQUEST);
 const maxBase64Chars = (bytes: number) => Math.ceil(bytes / 3) * 4;
 const boundedBase64Schema = (bytes: number) =>
   z.string().min(1).max(maxBase64Chars(bytes));
@@ -136,18 +133,27 @@ export const consumedJoinRequestRefSchema = z.object({
 
 export const consumedJoinRequestWithGroupRefSchema =
   consumedJoinRequestRefSchema.extend({
-    gid: z.string().min(1),
+    gid: identifierSchema,
   });
 
 export const fetchPendingWelcomesInputSchema = z
   .object({
-    consumed: consumedSchema.pipe(z.array(consumedWelcomeRefSchema)).optional(),
+    consumed: z
+      .array(consumedWelcomeRefSchema)
+      .max(MAX_COORDINATOR_ACKS_PER_REQUEST)
+      .optional(),
     cursor: cursorSchema.optional(),
     limit: pageLimitSchema.optional(),
   })
   .refine((input) => input.limit !== undefined || input.cursor === undefined, {
     message: "cursor requires limit",
-  });
+  })
+  .refine(
+    (input) => input.cursor === undefined || input.consumed === undefined,
+    {
+      message: "consumed requires the first page",
+    },
+  );
 
 export const fetchPendingWelcomesOutputSchema = z.object({
   welcomes: z.array(pendingWelcomeSchema),
@@ -194,8 +200,9 @@ const fetchManyPendingJoinRequestsGroupsSchema = z
 export const fetchManyPendingJoinRequestsInputSchema = z
   .object({
     groups: fetchManyPendingJoinRequestsGroupsSchema,
-    consumed: consumedSchema
-      .pipe(z.array(consumedJoinRequestWithGroupRefSchema))
+    consumed: z
+      .array(consumedJoinRequestWithGroupRefSchema)
+      .max(MAX_COORDINATOR_ACKS_PER_REQUEST)
       .optional(),
     limit: pageLimitSchema.optional(),
   })
@@ -204,6 +211,12 @@ export const fetchManyPendingJoinRequestsInputSchema = z
       input.limit !== undefined ||
       input.groups.every((group) => group.cursor === undefined),
     { message: "cursor requires limit" },
+  )
+  .refine(
+    (input) =>
+      input.consumed === undefined ||
+      input.groups.every((group) => group.cursor === undefined),
+    { message: "consumed requires the first page" },
   );
 
 export const joinRequestWithGroupSchema = joinRequestSchema.extend({
@@ -247,14 +260,26 @@ export const fetchGroupMessagesOutputSchema = z.object({
   messages: z.array(groupMessageSchema),
 });
 
-export const fetchManyGroupMessagesInputSchema = z.object({
-  groups: z
-    .array(fetchGroupMessagesInputSchema)
-    .min(1)
-    .max(MAX_COORDINATOR_GROUPS_PER_REQUEST)
-    .refine(hasUniqueGroups, { message: "Duplicate group id" }),
-  limit: pageLimitSchema.optional(),
+const fetchGroupMessagesPageInputSchema = fetchGroupMessagesInputSchema.extend({
+  /** Exclusive upper cursor captured by the first page of a bounded read. */
+  before: z.number().int().positive().optional(),
 });
+
+export const fetchManyGroupMessagesInputSchema = z
+  .object({
+    groups: z
+      .array(fetchGroupMessagesPageInputSchema)
+      .min(1)
+      .max(MAX_COORDINATOR_GROUPS_PER_REQUEST)
+      .refine(hasUniqueGroups, { message: "Duplicate group id" }),
+    limit: pageLimitSchema.optional(),
+  })
+  .refine(
+    (input) =>
+      input.limit !== undefined ||
+      input.groups.every((group) => group.before === undefined),
+    { message: "before requires limit" },
+  );
 
 export const fetchManyGroupMessagesOutputSchema =
   fetchGroupMessagesOutputSchema.extend({

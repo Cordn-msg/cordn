@@ -86,9 +86,9 @@ export interface FetchGroupMessagesInput {
   limit?: number;
 }
 
-export interface ListAllKeyPackagesOptions {
-  afterSequence?: number;
-  limit: number;
+export interface IterateGroupMessagesInput extends FetchGroupMessagesInput {
+  /** Exclusive upper cursor for a bounded catch-up snapshot. */
+  beforeCursor?: number;
 }
 
 export type SubscribeGroupMessagesInput = FetchGroupMessagesInput;

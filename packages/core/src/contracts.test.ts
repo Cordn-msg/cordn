@@ -7,6 +7,7 @@ import {
   listAvailableKeyPackagesInputSchema,
   MAX_COORDINATOR_ACKS_PER_REQUEST,
   MAX_COORDINATOR_GROUPS_PER_REQUEST,
+  MAX_COORDINATOR_IDENTIFIER_CHARS,
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
   MAX_COORDINATOR_PAGE_LIMIT,
@@ -83,6 +84,18 @@ describe("coordinator input bounds", () => {
         ),
       }).success,
     ).toBe(false);
+    expect(
+      fetchManyPendingJoinRequestsInputSchema.safeParse({
+        groups: [{ gid: "group" }],
+        consumed: [
+          {
+            gid: "g".repeat(MAX_COORDINATOR_IDENTIFIER_CHARS + 1),
+            pk: "pk",
+            at: 1,
+          },
+        ],
+      }).success,
+    ).toBe(false);
   });
 
   test("rejects duplicate groups and cursors without a limit", () => {
@@ -110,9 +123,27 @@ describe("coordinator input bounds", () => {
       fetchPendingWelcomesInputSchema.safeParse({ cursor: "1" }).success,
     ).toBe(false);
     expect(
+      fetchPendingWelcomesInputSchema.safeParse({
+        cursor: "1:2",
+        limit: 1,
+        consumed: [{ kp_ref: "ref", at: 1 }],
+      }).success,
+    ).toBe(false);
+    expect(
       fetchManyPendingJoinRequestsInputSchema.safeParse({
         groups: [{ gid: "a", cursor: "1" }],
       }).success,
     ).toBe(false);
+    expect(
+      fetchManyGroupMessagesInputSchema.safeParse({
+        groups: [{ gid: "a", before: 2 }],
+      }).success,
+    ).toBe(false);
+    expect(
+      fetchManyGroupMessagesInputSchema.safeParse({
+        groups: [{ gid: "a", before: 2 }],
+        limit: 1,
+      }).success,
+    ).toBe(true);
   });
 });

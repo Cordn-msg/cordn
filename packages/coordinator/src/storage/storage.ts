@@ -5,7 +5,7 @@ import type {
   FetchManyGroupMessagesInput,
   FetchManyPendingJoinRequestsInput,
   FetchGroupMessagesInput,
-  ListAllKeyPackagesOptions,
+  IterateGroupMessagesInput,
   GroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
@@ -62,12 +62,12 @@ export interface CoordinatorStorage {
     record: PublishedKeyPackageRecord,
   ): PublishedKeyPackageRecord;
   listKeyPackagesForIdentity(stablePubkey: string): PublishedKeyPackageRecord[];
-  listAllKeyPackages(
-    options?: ListAllKeyPackagesOptions,
-  ): PublishedKeyPackageRecord[];
+  listAllKeyPackages(): PublishedKeyPackageRecord[];
   iterateAllKeyPackages(
     afterSequence?: number,
+    beforeSequence?: number,
   ): Iterable<PublishedKeyPackageRecord>;
+  getLastKeyPackageSequence(): number;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   removeKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
   consumeKeyPackage(identifier: string): PublishedKeyPackageRecord | null;
@@ -91,7 +91,9 @@ export interface CoordinatorStorage {
   iteratePendingWelcomes(
     targetStablePubkey: string,
     afterSequence?: number,
+    beforeSequence?: number,
   ): Iterable<WelcomeQueueRecord>;
+  getLastWelcomeSequence(targetStablePubkey: string): number;
   /**
    * Delete welcomes older than the max-age ceiling.
    *
@@ -120,7 +122,9 @@ export interface CoordinatorStorage {
   iteratePendingJoinRequests(
     groupId: string,
     afterSequence?: number,
+    beforeSequence?: number,
   ): Iterable<JoinRequestRecord>;
+  getLastJoinRequestSequence(groupId: string): number;
   /**
    * Fetch all pending join requests for multiple groups.
    *
@@ -148,7 +152,7 @@ export interface CoordinatorStorage {
    */
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[];
   iterateGroupMessages(
-    input: FetchGroupMessagesInput,
+    input: IterateGroupMessagesInput,
   ): Iterable<GroupMessageRecord>;
   /**
    * Fetch messages for multiple groups while preserving independent per-group
