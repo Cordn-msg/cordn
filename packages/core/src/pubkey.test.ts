@@ -16,6 +16,21 @@ describe("normalizePubkeyReference", () => {
     expect(normalizePubkeyReference(npubOf(HEX).toUpperCase())).toBe(HEX);
   });
 
+  test("does not echo the rejected value", () => {
+    const nsec = bech32.encode("nsec", bech32.toWords(Buffer.alloc(32, 7)), 90);
+    let message = "";
+    try {
+      normalizePubkeyReference(nsec);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+
+    expect(message).toBe(
+      "Invalid pubkey reference: expected a 64-char hex pubkey or an npub",
+    );
+    expect(message).not.toContain(nsec);
+  });
+
   test("rejects other bech32 types and malformed input", () => {
     expect(() => normalizePubkeyReference("")).toThrow("Invalid pubkey");
     expect(() => normalizePubkeyReference(HEX.slice(0, 63))).toThrow(

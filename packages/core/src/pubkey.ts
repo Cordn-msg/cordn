@@ -32,5 +32,8 @@ export function normalizePubkeyReference(value: string): string {
     }
   }
 
-  throw new Error(`Invalid pubkey: ${value}`);
+  // Never echo the value: an `nsec` sent by mistake would land in server logs.
+  throw new Error(
+    "Invalid pubkey reference: expected a 64-char hex pubkey or an npub",
+  );
 }

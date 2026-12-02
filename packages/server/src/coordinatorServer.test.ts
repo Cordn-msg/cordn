@@ -310,11 +310,8 @@ describe("CoordinatorAdapter", () => {
       createExtra(alice.actor.stablePubkey, aliceEvent.id),
     );
 
-    const npub = bech32.encode(
-      "npub",
-      bech32.toWords(Buffer.from(bob.actor.stablePubkey, "hex")),
-      5000,
-    );
+    const npubOf = (pubkey: string) =>
+      bech32.encode("npub", bech32.toWords(Buffer.from(pubkey, "hex")), 5000);
 
     expect(
       adapter
@@ -324,16 +321,23 @@ describe("CoordinatorAdapter", () => {
         .structuredContent.keyPackages.map((entry) => entry.kp_ref),
     ).toEqual(["kp-bob-search"]);
     expect(
-      adapter.listAvailableKeyPackages({ search: [npub] }).structuredContent
-        .keyPackages,
+      adapter.listAvailableKeyPackages({
+        search: [npubOf(bob.actor.stablePubkey)],
+      }).structuredContent.keyPackages,
     ).toMatchObject([{ pk: bob.actor.stablePubkey }]);
     expect(
       adapter.listAvailableKeyPackages({ search: ["0".repeat(64)] })
         .structuredContent.keyPackages,
     ).toEqual([]);
 
+    // Mixed sources in one request: uppercase hex, then npubs, plus a
+    // cross-format duplicate of Alice.
     const firstPage = adapter.listAvailableKeyPackages({
-      search: [alice.actor.stablePubkey, bob.actor.stablePubkey],
+      search: [
+        alice.actor.stablePubkey.toUpperCase(),
+        npubOf(bob.actor.stablePubkey),
+        npubOf(alice.actor.stablePubkey),
+      ],
       limit: 2,
     });
     expect(
