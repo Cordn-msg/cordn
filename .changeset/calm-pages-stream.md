@@ -25,8 +25,8 @@ per-request cap across several calls while following all pages transparently.
 
 Inbound requests are bounded: pages, groups, acks and key-package removals per
 request (500 each), MLS payloads (1 MiB decoded), key packages (64 KiB decoded),
-and identifier lengths. Cursors sent without `limit` and duplicate group ids are
-rejected instead of silently ignored.
+and identifier lengths. Opaque continuation cursors sent without `limit` and
+duplicate group ids are rejected instead of silently ignored.
 
 Cordn no longer fragments stream records itself: it writes one
 newline-delimited record per CEP-41 write and leaves chunk sizing to the SDK.

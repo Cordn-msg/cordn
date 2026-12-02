@@ -573,6 +573,53 @@ describe("CoordinatorAdapter", () => {
     expect(second.structuredContent.next).toBeUndefined();
   });
 
+  test("keeps a group's position when its first record exceeds the remaining byte budget", () => {
+    const coordinator = new Coordinator();
+    const adapter = new CoordinatorAdapter(coordinator);
+    adapter.postGroupMessage({
+      gid: "budget-small",
+      msg_64: encodeBase64(Uint8Array.from([1])),
+    });
+    adapter.postGroupMessage({
+      gid: "budget-large",
+      msg_64: encodeBase64(new Uint8Array(300 * 1024)),
+    });
+    adapter.postGroupMessage({
+      gid: "budget-large",
+      msg_64: encodeBase64(Uint8Array.from([2])),
+    });
+
+    // The small group finishes the page's byte budget, so the large group's
+    // first record is not taken at all and its continuation must not advance.
+    const first = adapter.fetchManyGroupMessages({
+      groups: [{ gid: "budget-small" }, { gid: "budget-large" }],
+      limit: 10,
+    });
+    expect(
+      first.structuredContent.messages.map((message) => [
+        message.gid,
+        message.cursor,
+      ]),
+    ).toEqual([["budget-small", 1]]);
+    expect(first.structuredContent.next?.groups).toEqual([
+      { gid: "budget-large", before: 3 },
+    ]);
+
+    const second = adapter.fetchManyGroupMessages({
+      ...first.structuredContent.next!,
+    });
+    expect(
+      second.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([1]);
+    const third = adapter.fetchManyGroupMessages({
+      ...second.structuredContent.next!,
+    });
+    expect(
+      third.structuredContent.messages.map((message) => message.cursor),
+    ).toEqual([2]);
+    expect(third.structuredContent.next).toBeUndefined();
+  });
+
   test("paginates welcomes with opaque cursors and retires acks first", async () => {
     const coordinator = new Coordinator();
     const adapter = new CoordinatorAdapter(coordinator);

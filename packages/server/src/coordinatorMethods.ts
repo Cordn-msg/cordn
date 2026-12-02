@@ -808,9 +808,13 @@ export class CoordinatorAdapter {
       );
       if (result.hasMore) {
         stopped = true;
+        // No record was taken from this group when its first record alone
+        // exceeds what is left of the page byte budget; keep its position.
         nextGroups.push({
           gid: group.gid,
-          cursor: encodeStorageRecordCursor(result.last!, group.beforeSequence),
+          cursor: result.last
+            ? encodeStorageRecordCursor(result.last, group.beforeSequence)
+            : encodeStorageCursor(group.afterSequence, group.beforeSequence),
         });
       }
     }
@@ -896,7 +900,11 @@ export class CoordinatorAdapter {
       );
       if (result.hasMore) {
         stopped = true;
-        nextGroups.push({ ...group, after: result.last!.cursor });
+        // Byte budget spent by earlier groups: this group contributed nothing,
+        // so continue from where it started rather than from a missing record.
+        nextGroups.push(
+          result.last ? { ...group, after: result.last.cursor } : group,
+        );
       }
     }
 
