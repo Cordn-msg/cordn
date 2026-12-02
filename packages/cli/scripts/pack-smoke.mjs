@@ -14,15 +14,25 @@ import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const coreDir = resolve(packageDir, "..", "core");
 const temporaryDir = await mkdtemp(join(tmpdir(), "cordn-cli-pack-"));
 
 try {
+  // The archive pins the workspace core version, which a release publishes in
+  // the same batch. Pack core from this commit too, so the smoke install never
+  // waits on the registry for a version the runner cannot see yet.
+  await exec("pnpm", ["run", "build"], { cwd: coreDir });
+  await exec("pnpm", ["pack", "--pack-destination", temporaryDir], {
+    cwd: coreDir,
+  });
   await exec("pnpm", ["pack", "--pack-destination", temporaryDir], {
     cwd: packageDir,
   });
-  const archiveName = (await readdir(temporaryDir)).find((name) =>
-    name.endsWith(".tgz"),
-  );
+  const archives = await readdir(temporaryDir);
+  const coreArchiveName = archives.find((name) => name.startsWith("cordn-core-"));
+  if (!coreArchiveName) throw new Error("pnpm pack produced no core archive");
+  const coreArchive = join(temporaryDir, coreArchiveName);
+  const archiveName = archives.find((name) => name.startsWith("cordn-cli-"));
   if (!archiveName) throw new Error("pnpm pack did not produce an archive");
   const archive = join(temporaryDir, archiveName);
 
@@ -62,7 +72,14 @@ try {
   );
   await exec(
     "npm",
-    ["install", "--ignore-scripts", "--no-audit", "--no-fund", archive],
+    [
+      "install",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      coreArchive,
+      archive,
+    ],
     { cwd: installDir },
   );
 
@@ -103,6 +120,22 @@ try {
   );
   if (!status.includes("groupCount: 0")) {
     throw new Error("installed CLI could not bootstrap with hosted defaults");
+  }
+
+  const coreManifest = JSON.parse(
+    await readFile(join(coreDir, "package.json"), "utf8"),
+  );
+  const installedCoreManifest = JSON.parse(
+    await readFile(
+      join(installDir, "node_modules", "@cordn", "core", "package.json"),
+      "utf8",
+    ),
+  );
+  // Resolved from the local archive, not a registry copy or an older tag.
+  if (installedCoreManifest.version !== coreManifest.version) {
+    throw new Error(
+      `installed @cordn/core ${installedCoreManifest.version} is not this commit's ${coreManifest.version}`,
+    );
   }
 
   const installedManifest = JSON.parse(
