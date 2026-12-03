@@ -1,5 +1,12 @@
 # @cordn/test-utils
 
+## 0.5.7
+
+### Patch Changes
+
+- Updated dependencies [1edfa68]
+  - @cordn/core@0.8.0
+
 ## 0.5.6
 
 ### Patch Changes
