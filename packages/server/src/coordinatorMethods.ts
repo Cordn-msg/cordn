@@ -18,6 +18,7 @@ import {
   isLastResortKeyPackage,
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+  normalizePubkeyReference,
 } from "@cordn/core";
 import type {
   GroupMessageRecord,
@@ -65,12 +66,17 @@ const credentialIdentityDecoder = new TextDecoder();
 
 export interface AbuseProtectionOptions {
   rateLimit: TokenBucketRateLimitConfig;
+  /** Server-wide ceiling on inbound MLS payload bytes. One shared bucket, so
+   *  a cheap new identity cannot bypass it. */
+  inboundByteRate?: TokenBucketRateLimitConfig;
   keyPackageQuota: {
     maxPerIdentity: number;
     maxLastResortPerIdentity: number;
   };
   logRejections: boolean;
 }
+
+const GLOBAL_INBOUND_BUCKET = "inbound-bytes";
 
 function decodeKeyPackageBase64(kp_64: string): KeyPackage {
   try {
@@ -165,6 +171,18 @@ async function verifyPublishedKeyPackageBinding(params: {
   }
 
   return stablePubkey;
+}
+
+/** Canonicalize the caller's search identities so every continuation keeps
+ *  the same filter in the form the coordinator indexes. */
+function normalizeSearchPubkeys(
+  search: readonly string[] | undefined,
+): string[] | undefined {
+  if (search === undefined) {
+    return undefined;
+  }
+
+  return [...new Set(search.map((value) => normalizePubkeyReference(value)))];
 }
 
 function mapAvailableKeyPackage(record: {
@@ -336,6 +354,7 @@ export class CoordinatorAdapter {
   private readonly coordinator: Coordinator;
   private readonly resolveRequestEvent?: ResolveRequestEvent;
   private readonly rateLimiter: TokenBucketRateLimiter;
+  private readonly inboundByteLimiter: TokenBucketRateLimiter;
   private readonly abuseProtection: AbuseProtectionOptions;
   private readonly logger: ServerLogger;
   private readonly metrics = new Map<string, number>();
@@ -364,11 +383,41 @@ export class CoordinatorAdapter {
     this.rateLimiter = new TokenBucketRateLimiter(
       this.abuseProtection.rateLimit,
     );
+    this.inboundByteLimiter = new TokenBucketRateLimiter(
+      this.abuseProtection.inboundByteRate ?? {
+        enabled: true,
+        refillPerMinute: 32 * 1024 * 1024,
+        burst: 8 * 1024 * 1024,
+        idleTtlMs: 0,
+      },
+    );
     this.logger = logger;
   }
 
-  close(): void {
-    this.coordinator.close();
+  async close(): Promise<void> {
+    this.rateLimiter.close();
+    this.inboundByteLimiter.close();
+    // Drains replay iterators before the storage backend goes away.
+    await this.coordinator.close();
+  }
+
+  /** Reject before decoding when one caller (or many) would exceed the
+   *  server-wide inbound byte ceiling. */
+  private chargeInboundBytes(methodName: string, bytes: number): void {
+    if (
+      this.inboundByteLimiter.check(GLOBAL_INBOUND_BUCKET, Date.now(), bytes)
+    ) {
+      return;
+    }
+
+    if (this.abuseProtection.logRejections) {
+      this.logger.warn(
+        { type: "inbound_bytes", method: methodName, bytes },
+        "cordn abuse protection rejection",
+      );
+    }
+
+    throw new Error("Inbound byte budget exceeded");
   }
 
   private recordOperation(methodName: string): void {
@@ -400,46 +449,20 @@ export class CoordinatorAdapter {
     throw new Error("Rate limit exceeded");
   }
 
-  private enforceKeyPackageQuota(
+  /** Decide which stored key packages the incoming one replaces, rejecting
+   *  the publish first. Nothing is deleted until every check has passed, so a
+   *  rejected publish can never destroy an existing last-resort package. */
+  private planKeyPackageEviction(
     stablePubkey: string,
     incomingKeyPackage: KeyPackage,
-  ): void {
+  ): string[] {
     const records = this.coordinator.listKeyPackagesForIdentity(stablePubkey);
-    const incomingIsLastResort = isLastResortKeyPackage(incomingKeyPackage);
     const maxPerIdentity = this.abuseProtection.keyPackageQuota.maxPerIdentity;
     const maxLastResortPerIdentity =
       this.abuseProtection.keyPackageQuota.maxLastResortPerIdentity;
 
-    if (incomingIsLastResort) {
-      const existingLastResortRecords = records.filter(
-        (record) => record.isLastResort,
-      );
-
-      if (
-        maxLastResortPerIdentity > 0 &&
-        existingLastResortRecords.length >= maxLastResortPerIdentity
-      ) {
-        const recordsToRemove = existingLastResortRecords.slice(
-          0,
-          existingLastResortRecords.length - maxLastResortPerIdentity + 1,
-        );
-        for (const record of recordsToRemove) {
-          this.coordinator.removeKeyPackage(record.keyPackageRef);
-        }
-      }
-
-      const nonLastResortCount =
-        records.length - existingLastResortRecords.length;
-      if (
-        maxPerIdentity > 0 &&
-        nonLastResortCount +
-          Math.min(
-            existingLastResortRecords.length,
-            maxLastResortPerIdentity - 1,
-          ) +
-          1 >
-          maxPerIdentity
-      ) {
+    if (!isLastResortKeyPackage(incomingKeyPackage)) {
+      if (maxPerIdentity > 0 && records.length >= maxPerIdentity) {
         this.logQuotaRejection(
           stablePubkey,
           "max key packages per identity exceeded",
@@ -447,16 +470,44 @@ export class CoordinatorAdapter {
         throw new Error("Key package quota exceeded");
       }
 
-      return;
+      return [];
     }
 
-    if (maxPerIdentity > 0 && records.length >= maxPerIdentity) {
+    const existingLastResortRecords = records.filter(
+      (record) => record.isLastResort,
+    );
+    // 0 means no last-resort limit, as it does for the total quota. They all
+    // still count toward that total, or the ceiling would silently not hold.
+    const lastResortUnlimited = maxLastResortPerIdentity <= 0;
+    const retainedLastResortRecords = lastResortUnlimited
+      ? existingLastResortRecords.length
+      : Math.min(
+          existingLastResortRecords.length,
+          maxLastResortPerIdentity - 1,
+        );
+    const nonLastResortCount =
+      records.length - existingLastResortRecords.length;
+
+    if (
+      maxPerIdentity > 0 &&
+      nonLastResortCount + retainedLastResortRecords + 1 > maxPerIdentity
+    ) {
       this.logQuotaRejection(
         stablePubkey,
         "max key packages per identity exceeded",
       );
       throw new Error("Key package quota exceeded");
     }
+
+    const excess = lastResortUnlimited
+      ? 0
+      : existingLastResortRecords.length - maxLastResortPerIdentity + 1;
+
+    return excess > 0
+      ? existingLastResortRecords
+          .slice(0, excess)
+          .map((record) => record.keyPackageRef)
+      : [];
   }
 
   private logQuotaRejection(clientPubkey: string, reason: string): void {
@@ -479,6 +530,10 @@ export class CoordinatorAdapter {
     extra: ToolExtra,
   ) {
     const clientPubkey = requireClientPubkey(extra);
+    this.chargeInboundBytes(
+      COORDINATOR_METHODS.publishKeyPackage,
+      input.kp_64.length,
+    );
     const keyPackage = decodeKeyPackageBase64(input.kp_64);
     const requestEventId = getRequestEventId(extra);
     const publicationEvent = requestEventId
@@ -494,14 +549,26 @@ export class CoordinatorAdapter {
       keyPackage,
     });
 
-    this.enforceKeyPackageQuota(stablePubkey, keyPackage);
+    // Storage rejects a duplicate ref on insert; checking first keeps a failed
+    // publish from evicting the last-resort package it was meant to replace.
+    if (this.coordinator.getKeyPackage(input.kp_ref)) {
+      throw new Error(`Key package ref already published: ${input.kp_ref}`);
+    }
 
+    const evictions = this.planKeyPackageEviction(stablePubkey, keyPackage);
+
+    // Insert first: any storage failure must leave the packages it replaces
+    // intact, and a rejected publish must never destroy a last-resort key.
     const record = this.coordinator.publishKeyPackage({
       stablePubkey,
       keyPackageRef: input.kp_ref,
       keyPackage,
       publicationEvent,
     });
+
+    for (const keyPackageRef of evictions) {
+      this.coordinator.removeKeyPackage(keyPackageRef);
+    }
 
     this.recordOperation("publishKeyPackage");
 
@@ -540,13 +607,15 @@ export class CoordinatorAdapter {
   listAvailableKeyPackages(
     input: z.infer<typeof listAvailableKeyPackagesInputSchema>,
   ) {
+    const search = normalizeSearchPubkeys(input.search);
+
     // no extra available here; enforced in registration wrapper
     if (input.limit === undefined) {
       return {
         content: [],
         structuredContent: {
           keyPackages: this.coordinator
-            .listAllKeyPackages()
+            .listAllKeyPackages(search)
             .map(mapAvailableKeyPackage),
         },
       };
@@ -565,6 +634,7 @@ export class CoordinatorAdapter {
       this.coordinator.iterateAllKeyPackages(
         cursor.afterSequence,
         cursor.beforeSequence,
+        search,
       ),
       mapAvailableKeyPackage,
     );
@@ -576,6 +646,7 @@ export class CoordinatorAdapter {
         ...(result.hasMore && result.last
           ? {
               next: {
+                ...(search ? { search } : {}),
                 cursor: encodeStorageRecordCursor(
                   result.last,
                   cursor.beforeSequence,
@@ -681,6 +752,10 @@ export class CoordinatorAdapter {
 
   storeWelcome(input: z.infer<typeof storeWelcomeInputSchema>) {
     // no extra available here; enforced in registration wrapper
+    this.chargeInboundBytes(
+      COORDINATOR_METHODS.storeWelcome,
+      input.welcome_64.length,
+    );
     const record = this.coordinator.storeWelcome({
       targetStablePubkey: input.target_pk,
       keyPackageReference: input.kp_ref,
@@ -832,6 +907,10 @@ export class CoordinatorAdapter {
   }
 
   postGroupMessage(input: z.infer<typeof postGroupMessageInputSchema>) {
+    this.chargeInboundBytes(
+      COORDINATOR_METHODS.postGroupMessage,
+      input.msg_64.length,
+    );
     const record = this.coordinator.postGroupMessage({
       opaqueMessage: decodeOpaqueMessageBase64(input.msg_64),
       groupId: input.gid,
@@ -1058,7 +1137,6 @@ export function registerCoordinatorMethods(
     };
   };
 
-  // TODO: Store the entire key package publish event
   server.registerTool(
     COORDINATOR_METHODS.publishKeyPackage,
     {
@@ -1076,7 +1154,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.listAvailableKeyPackages,
     {
       description:
-        "List available MLS key packages. Pass limit for a bounded page and follow next until absent; omitting limit returns the legacy complete list.",
+        "List available MLS key packages. Pass search with hex pubkeys or npubs to return only those identities, and limit for a bounded page followed by next until absent; omitting limit returns the legacy complete list.",
       inputSchema: listAvailableKeyPackagesInputSchema,
       outputSchema: listAvailableKeyPackagesOutputSchema,
     },
@@ -1101,7 +1179,6 @@ export function registerCoordinatorMethods(
       adapter.removeKeyPackages(input, extra),
     ),
   );
-  // TODO: Return the entire key package publish event
   server.registerTool(
     COORDINATOR_METHODS.consumeKeyPackage,
     {

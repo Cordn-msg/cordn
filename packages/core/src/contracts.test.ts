@@ -11,6 +11,7 @@ import {
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
   MAX_COORDINATOR_PAGE_LIMIT,
+  MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST,
   postGroupMessageInputSchema,
   publishKeyPackageInputSchema,
   storeWelcomeInputSchema,
@@ -96,6 +97,39 @@ describe("coordinator input bounds", () => {
         ],
       }).success,
     ).toBe(false);
+  });
+
+  test("bounds key package search identities", () => {
+    expect(
+      listAvailableKeyPackagesInputSchema.safeParse({ search: ["a"] }).success,
+    ).toBe(true);
+    expect(
+      listAvailableKeyPackagesInputSchema.safeParse({
+        search: Array.from(
+          { length: MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST },
+          () => "pk",
+        ),
+      }).success,
+    ).toBe(true);
+    expect(
+      listAvailableKeyPackagesInputSchema.safeParse({ search: [] }).success,
+    ).toBe(false);
+    expect(
+      listAvailableKeyPackagesInputSchema.safeParse({
+        search: Array.from(
+          { length: MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST + 1 },
+          () => "pk",
+        ),
+      }).success,
+    ).toBe(false);
+    // A filtered continuation is still a bounded page.
+    expect(
+      listAvailableKeyPackagesInputSchema.safeParse({
+        search: ["pk"],
+        cursor: "1:2",
+        limit: 1,
+      }).success,
+    ).toBe(true);
   });
 
   test("rejects duplicate groups and cursors without a limit", () => {

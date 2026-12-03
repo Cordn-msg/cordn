@@ -349,8 +349,10 @@ export async function executeReplCommand(
       break;
     }
     case "available-kps": {
+      const search = getPositionalArgs(args);
       const keyPackages = await session.listAvailableKeyPackageSummaries(
         parseCoordinatorOption(args),
+        search.length === 0 ? undefined : search,
       );
       output.write(
         `${formatList(keyPackages.map((entry) => formatKeyPackageSummary(entry)))}\n`,

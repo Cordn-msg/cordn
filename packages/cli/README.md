@@ -73,7 +73,7 @@ whoami
 gen-kp [alias] [--last-resort] [--local-only]
 publish-kp <alias> [--coordinator <pubkey>]
 key-packages
-available-kps
+available-kps [pubkeyOrNpub...]
 create-group <alias> [keyPackageAlias] [--watch]
 groups
 group-info [groupAlias]

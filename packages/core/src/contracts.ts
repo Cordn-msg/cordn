@@ -33,6 +33,7 @@ export const MAX_COORDINATOR_REMOVAL_REFS_PER_REQUEST = 500;
 export const MAX_COORDINATOR_MLS_PAYLOAD_BYTES = 1024 * 1024;
 export const MAX_COORDINATOR_KEY_PACKAGE_BYTES = 64 * 1024;
 export const MAX_COORDINATOR_IDENTIFIER_CHARS = 256;
+export const MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST = 500;
 
 const pageLimitSchema = z
   .number()
@@ -43,6 +44,10 @@ const identifierSchema = z
   .string()
   .min(1)
   .max(MAX_COORDINATOR_IDENTIFIER_CHARS);
+const searchPubkeysSchema = z
+  .array(identifierSchema)
+  .min(1)
+  .max(MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST);
 const cursorSchema = z.string().min(1).max(64);
 const maxBase64Chars = (bytes: number) => Math.ceil(bytes / 3) * 4;
 const boundedBase64Schema = (bytes: number) =>
@@ -97,6 +102,7 @@ export const removeKeyPackagesOutputSchema = z.object({
 
 export const listAvailableKeyPackagesInputSchema = z
   .object({
+    search: searchPubkeysSchema.optional(),
     cursor: cursorSchema.optional(),
     limit: pageLimitSchema.optional(),
   })
@@ -108,6 +114,7 @@ export const listAvailableKeyPackagesOutputSchema = z.object({
   keyPackages: z.array(availableKeyPackageSchema),
   next: z
     .object({
+      search: searchPubkeysSchema.optional(),
       cursor: cursorSchema,
       limit: pageLimitSchema,
     })

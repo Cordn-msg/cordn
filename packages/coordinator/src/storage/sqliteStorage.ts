@@ -16,6 +16,7 @@ import type {
   GroupRoutingRecord,
   JoinRequestRecord,
   IterateGroupMessagesInput,
+  PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   WelcomeQueueRecord,
 } from "../types.ts";
@@ -41,6 +42,14 @@ interface KeyPackageRow {
   is_last_resort: number;
   published_at: number;
   publication_event_json: string;
+}
+
+interface KeyPackageMetadataRow {
+  id: number;
+  stable_pubkey: string;
+  key_package_ref: string;
+  is_last_resort: number;
+  published_at: number;
 }
 
 interface WelcomeRow {
@@ -86,13 +95,9 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [string],
     KeyPackageRow
   >;
-  private readonly listAllKeyPackagesStatement: Database.Statement<
-    [],
-    KeyPackageRow
-  >;
   private readonly iterateAllKeyPackagesStatement: Database.Statement<
     [number, number],
-    KeyPackageRow
+    KeyPackageMetadataRow
   >;
   private readonly lastKeyPackageSequenceStatement: Database.Statement<
     [],
@@ -315,10 +320,11 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_messages_group_cursor_unique
       ON group_messages (group_id, cursor);
-
-      CREATE INDEX IF NOT EXISTS idx_group_messages_group_cursor
-      ON group_messages (group_id, cursor);
     `);
+
+    // The unique index already serves cursor range reads; a second index on
+    // the same columns only added write and disk cost.
+    this.database.exec("DROP INDEX IF EXISTS idx_group_messages_group_cursor");
 
     const groupMessagesColumns = this.database
       .prepare("PRAGMA table_info('group_messages')")
@@ -372,19 +378,11 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       WHERE stable_pubkey = ?
       ORDER BY id ASC
     `);
-    this.listAllKeyPackagesStatement = this.database.prepare<
-      [],
-      KeyPackageRow
-    >(`
-      SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
-      FROM key_packages
-      ORDER BY id ASC
-    `);
     this.iterateAllKeyPackagesStatement = this.database.prepare<
       [number, number],
-      KeyPackageRow
+      KeyPackageMetadataRow
     >(`
-      SELECT id, stable_pubkey, key_package_ref, key_package_bytes, is_last_resort, published_at, publication_event_json
+      SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at
       FROM key_packages
       WHERE id > ? AND id < ?
       ORDER BY id ASC
@@ -771,21 +769,48 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     return rows.map((row) => this.mapKeyPackageRow(row));
   }
 
-  listAllKeyPackages(): PublishedKeyPackageRecord[] {
-    return this.listAllKeyPackagesStatement
-      .all()
-      .map((row) => this.mapKeyPackageRow(row));
+  listAllKeyPackages(
+    stablePubkeys?: readonly string[],
+  ): PublishedKeyPackageMetadata[] {
+    return [...this.iterateAllKeyPackages(undefined, undefined, stablePubkeys)];
   }
 
   *iterateAllKeyPackages(
     afterSequence = 0,
     beforeSequence = Number.MAX_SAFE_INTEGER,
-  ): Iterable<PublishedKeyPackageRecord> {
+    stablePubkeys?: readonly string[],
+  ): Iterable<PublishedKeyPackageMetadata> {
+    if (stablePubkeys !== undefined) {
+      if (stablePubkeys.length === 0) {
+        return;
+      }
+      // The identity filter is a set of caller-supplied keys, so the IN list
+      // is parameterized per request rather than pinned in a prepared
+      // statement.
+      const placeholders = stablePubkeys.map(() => "?").join(", ");
+      const statement = this.database.prepare<unknown[], KeyPackageMetadataRow>(
+        `
+        SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at
+        FROM key_packages
+        WHERE id > ? AND id < ? AND stable_pubkey IN (${placeholders})
+        ORDER BY id ASC
+      `,
+      );
+      for (const row of statement.iterate(
+        afterSequence,
+        beforeSequence,
+        ...stablePubkeys,
+      )) {
+        yield this.mapKeyPackageMetadataRow(row);
+      }
+      return;
+    }
+
     for (const row of this.iterateAllKeyPackagesStatement.iterate(
       afterSequence,
       beforeSequence,
     )) {
-      yield this.mapKeyPackageRow(row);
+      yield this.mapKeyPackageMetadataRow(row);
     }
   }
 
@@ -971,6 +996,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       return [];
     }
 
+    // Per-group row limits are not expressible in the single CTE statement.
+    // Fall back to per-group reads so both backends bound the same way.
+    if (input.groups.some((group) => group.limit !== undefined)) {
+      return input.groups.flatMap((group) =>
+        this.fetchGroupMessages({
+          groupId: group.groupId,
+          afterCursor: group.afterCursor,
+          limit: group.limit,
+        }),
+      );
+    }
+
     const statement = this.getFetchManyGroupMessagesStatement(
       input.groups.length,
     );
@@ -1082,6 +1119,18 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     if (this.ownsDatabase) {
       this.database.close();
     }
+  }
+
+  private mapKeyPackageMetadataRow(
+    row: KeyPackageMetadataRow,
+  ): PublishedKeyPackageMetadata {
+    return {
+      sequence: row.id,
+      stablePubkey: row.stable_pubkey,
+      keyPackageRef: row.key_package_ref,
+      isLastResort: row.is_last_resort === 1,
+      publishedAt: row.published_at,
+    };
   }
 
   private mapKeyPackageRow(row: KeyPackageRow): PublishedKeyPackageRecord {

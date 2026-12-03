@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { finalizeEvent } from "nostr-tools/pure";
+import { bech32 } from "@scure/base";
 import {
   createGroup,
   encode,
@@ -255,6 +256,109 @@ describe("CoordinatorAdapter", () => {
     expect(consumed.structuredContent.keyPackage?.pk).toBe(
       alice.actor.stablePubkey,
     );
+  });
+
+  test("searches key packages by hex pubkey or npub across pages", async () => {
+    const coordinator = new Coordinator();
+    const alice = await createMemberArtifacts(createActor("alice-search"));
+    // A second key package for the same identity.
+    const aliceNext = await createMemberArtifacts(alice.actor);
+    const bob = await createMemberArtifacts(createActor("bob-search"));
+    const aliceEvent = createPublicationEvent({
+      pubkey: alice.actor.stablePubkey,
+      secretKey: alice.actor.secretKey,
+      keyPackageBase64: encodeBase64(
+        encode(keyPackageEncoder, alice.keyPackage),
+      ),
+    });
+    const bobEvent = createPublicationEvent({
+      pubkey: bob.actor.stablePubkey,
+      secretKey: bob.actor.secretKey,
+      keyPackageBase64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+    });
+    const adapter = new CoordinatorAdapter(coordinator, (requestEventId) => {
+      if (requestEventId === aliceEvent.id) {
+        return aliceEvent;
+      }
+
+      if (requestEventId === bobEvent.id) {
+        return bobEvent;
+      }
+
+      return null;
+    });
+
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-alice-search-1",
+        kp_64: encodeBase64(encode(keyPackageEncoder, alice.keyPackage)),
+      },
+      createExtra(alice.actor.stablePubkey, aliceEvent.id),
+    );
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-bob-search",
+        kp_64: encodeBase64(encode(keyPackageEncoder, bob.keyPackage)),
+      },
+      createExtra(bob.actor.stablePubkey, bobEvent.id),
+    );
+    await adapter.publishKeyPackage(
+      {
+        kp_ref: "kp-alice-search-2",
+        kp_64: encodeBase64(encode(keyPackageEncoder, aliceNext.keyPackage)),
+      },
+      createExtra(alice.actor.stablePubkey, aliceEvent.id),
+    );
+
+    const npubOf = (pubkey: string) =>
+      bech32.encode("npub", bech32.toWords(Buffer.from(pubkey, "hex")), 5000);
+
+    expect(
+      adapter
+        .listAvailableKeyPackages({
+          search: [bob.actor.stablePubkey.toUpperCase()],
+        })
+        .structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-bob-search"]);
+    expect(
+      adapter.listAvailableKeyPackages({
+        search: [npubOf(bob.actor.stablePubkey)],
+      }).structuredContent.keyPackages,
+    ).toMatchObject([{ pk: bob.actor.stablePubkey }]);
+    expect(
+      adapter.listAvailableKeyPackages({ search: ["0".repeat(64)] })
+        .structuredContent.keyPackages,
+    ).toEqual([]);
+
+    // Mixed sources in one request: uppercase hex, then npubs, plus a
+    // cross-format duplicate of Alice.
+    const firstPage = adapter.listAvailableKeyPackages({
+      search: [
+        alice.actor.stablePubkey.toUpperCase(),
+        npubOf(bob.actor.stablePubkey),
+        npubOf(alice.actor.stablePubkey),
+      ],
+      limit: 2,
+    });
+    expect(
+      firstPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-alice-search-1", "kp-bob-search"]);
+    expect(firstPage.structuredContent.next?.search).toEqual([
+      alice.actor.stablePubkey,
+      bob.actor.stablePubkey,
+    ]);
+
+    const secondPage = adapter.listAvailableKeyPackages({
+      ...firstPage.structuredContent.next,
+    });
+    expect(
+      secondPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
+    ).toEqual(["kp-alice-search-2"]);
+    expect(secondPage.structuredContent.next).toBeUndefined();
+
+    expect(() =>
+      adapter.listAvailableKeyPackages({ search: ["npub1invalid"] }),
+    ).toThrow("Invalid pubkey");
   });
 
   test("removes only caller-owned key packages", async () => {
@@ -1351,13 +1455,10 @@ describe("CoordinatorAdapter", () => {
     });
 
     let secondMessageBytes: Uint8Array | null = null;
-    const originalFetchManyGroupMessages =
-      coordinator.fetchManyGroupMessages.bind(coordinator);
-    coordinator.fetchManyGroupMessages = ((input) => {
-      if (
-        input.groups.some((group) => group.groupId === "group-many-race") &&
-        secondMessageBytes
-      ) {
+    const originalIterateGroupMessages =
+      coordinator.iterateGroupMessages.bind(coordinator);
+    coordinator.iterateGroupMessages = ((input) => {
+      if (input.groupId === "group-many-race" && secondMessageBytes) {
         coordinator.postGroupMessage({
           groupId: "group-many-race",
           opaqueMessage: secondMessageBytes,
@@ -1365,8 +1466,8 @@ describe("CoordinatorAdapter", () => {
         secondMessageBytes = null;
       }
 
-      return originalFetchManyGroupMessages(input);
-    }) as typeof coordinator.fetchManyGroupMessages;
+      return originalIterateGroupMessages(input);
+    }) as typeof coordinator.iterateGroupMessages;
 
     const secondMessage = await createApplicationMessageBytes({
       state: firstMessage.newState,
@@ -1695,6 +1796,135 @@ describe("CoordinatorAdapter", () => {
         clientPubkey: `${alice.actor.stablePubkey.slice(0, 12)}…`,
       },
     });
+  });
+
+  test("a rejected last-resort replacement keeps the existing package", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-last-resort-rejected");
+    const regular = await createMemberArtifacts(actor);
+    const firstLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const secondLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const submit = async (kp_ref: string, member: typeof regular) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+    );
+
+    await submit("occupied-ref", regular);
+    await submit("last-resort-ref", firstLastResort);
+
+    // The replacement inserts under an occupied ref, so the insert fails after
+    // quota eviction would have removed the current last-resort package.
+    await expect(submit("occupied-ref", secondLastResort)).rejects.toThrow(
+      "Key package ref already published",
+    );
+    expect(coordinator.getKeyPackage("last-resort-ref")).not.toBeNull();
+  });
+
+  test("a failed insert keeps the last-resort package it was replacing", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-storage-failure");
+    const oldLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const newLastResort = await createMemberArtifacts(actor, {
+      lastResort: true,
+    });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+    );
+    const submit = async (kp_ref: string, member: typeof oldLastResort) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+
+    await submit("surviving-last-resort", oldLastResort);
+
+    const publish = coordinator.publishKeyPackage.bind(coordinator);
+    coordinator.publishKeyPackage = () => {
+      throw new Error("simulated storage failure");
+    };
+
+    await expect(submit("replacement", newLastResort)).rejects.toThrow(
+      "simulated storage failure",
+    );
+    expect(coordinator.getKeyPackage("surviving-last-resort")).not.toBeNull();
+
+    coordinator.publishKeyPackage = publish;
+  });
+
+  test("counts retained last-resort packages against the total quota", async () => {
+    const coordinator = new Coordinator();
+    const actor = createActor("alice-unlimited-last-resort");
+    const regular = await createMemberArtifacts(actor);
+    const lastResort = await createMemberArtifacts(actor, { lastResort: true });
+    const events = new Map<string, ReturnType<typeof createPublicationEvent>>();
+    const adapter = new CoordinatorAdapter(
+      coordinator,
+      (id) => events.get(id) ?? null,
+      {
+        rateLimit: {
+          enabled: false,
+          refillPerMinute: 0,
+          burst: 0,
+          idleTtlMs: 0,
+        },
+        keyPackageQuota: { maxPerIdentity: 2, maxLastResortPerIdentity: 0 },
+        logRejections: false,
+      },
+    );
+    const submit = async (kp_ref: string, member: typeof regular) => {
+      const kp_64 = encodeBase64(encode(keyPackageEncoder, member.keyPackage));
+      const event = createPublicationEvent({
+        pubkey: actor.stablePubkey,
+        secretKey: actor.secretKey,
+        keyPackageBase64: kp_64,
+      });
+      events.set(event.id, event);
+      return adapter.publishKeyPackage(
+        { kp_ref, kp_64 },
+        createExtra(actor.stablePubkey, event.id),
+      );
+    };
+
+    await submit("regular-ref", regular);
+    await submit("last-resort-ref", lastResort);
+
+    // A zero last-resort limit must not exempt those packages from the total.
+    await expect(submit("one-too-many", lastResort)).rejects.toThrow(
+      "Key package quota exceeded",
+    );
+    expect(
+      coordinator.listKeyPackagesForIdentity(actor.stablePubkey),
+    ).toHaveLength(2);
   });
 
   test("replaces the previous last-resort key package for the same identity", async () => {

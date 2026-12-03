@@ -20,6 +20,7 @@ import {
   fetchManyPendingJoinRequestsOutputSchema,
   fetchPendingWelcomesOutputSchema,
   listAvailableKeyPackagesOutputSchema,
+  normalizePubkeyReference,
   type PostGroupMessageInput,
   postGroupMessageOutputSchema,
   type PublishKeyPackageInput,
@@ -393,20 +394,29 @@ export class cordnClient implements coordinatorClient {
   async ListAvailableKeyPackages(
     args: ListAvailableKeyPackagesInput = {},
   ): Promise<ListAvailableKeyPackagesOutput> {
-    return {
-      keyPackages: await this.collectPages(
-        args,
-        (input) =>
-          this.call(
-            "ephemeral",
-            COORDINATOR_METHODS.listAvailableKeyPackages,
-            input,
-            listAvailableKeyPackagesOutputSchema,
-          ),
-        (result) => result.keyPackages,
-        "kp_list",
-      ),
-    };
+    const keyPackages = await this.collectPages(
+      args,
+      (input) =>
+        this.call(
+          "ephemeral",
+          COORDINATOR_METHODS.listAvailableKeyPackages,
+          input,
+          listAvailableKeyPackagesOutputSchema,
+        ),
+      (result) => result.keyPackages,
+      "kp_list",
+    );
+
+    if (args.search === undefined) {
+      return { keyPackages };
+    }
+
+    // A coordinator that predates `search` strips the unknown field and
+    // returns every identity, so filter locally as well.
+    const wanted = new Set(
+      args.search.map((value) => normalizePubkeyReference(value)),
+    );
+    return { keyPackages: keyPackages.filter((entry) => wanted.has(entry.pk)) };
   }
 
   async FetchPendingWelcomes(

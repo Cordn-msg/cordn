@@ -67,7 +67,7 @@ export async function connectServer(
 ): Promise<
   ReturnType<typeof createServer> & {
     transport: NostrServerTransport;
-    close: () => void;
+    close: () => Promise<void>;
   }
 > {
   const transport = new NostrServerTransport({
@@ -104,8 +104,11 @@ export async function connectServer(
   return {
     ...instanceWithResolver,
     transport,
-    close: () => {
-      instanceWithResolver.adapter.close();
+    close: async () => {
+      // Relay first so no new work arrives; the adapter then drains replay
+      // iterators before releasing storage.
+      await transport.close().catch(() => undefined);
+      await instanceWithResolver.adapter.close();
     },
   };
 }
