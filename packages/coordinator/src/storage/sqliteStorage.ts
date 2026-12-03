@@ -99,6 +99,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     [number, number],
     KeyPackageMetadataRow
   >;
+  private readonly iterateAllKeyPackagesDescendingStatement: Database.Statement<
+    [number, number],
+    KeyPackageMetadataRow
+  >;
   private readonly lastKeyPackageSequenceStatement: Database.Statement<
     [],
     { sequence: number }
@@ -386,6 +390,15 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       FROM key_packages
       WHERE id > ? AND id < ?
       ORDER BY id ASC
+    `);
+    this.iterateAllKeyPackagesDescendingStatement = this.database.prepare<
+      [number, number],
+      KeyPackageMetadataRow
+    >(`
+      SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at
+      FROM key_packages
+      WHERE id > ? AND id < ?
+      ORDER BY id DESC
     `);
     this.lastKeyPackageSequenceStatement = this.database.prepare<
       [],
@@ -779,6 +792,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
     afterSequence = 0,
     beforeSequence = Number.MAX_SAFE_INTEGER,
     stablePubkeys?: readonly string[],
+    descending = false,
   ): Iterable<PublishedKeyPackageMetadata> {
     if (stablePubkeys !== undefined) {
       if (stablePubkeys.length === 0) {
@@ -793,7 +807,7 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
         SELECT id, stable_pubkey, key_package_ref, is_last_resort, published_at
         FROM key_packages
         WHERE id > ? AND id < ? AND stable_pubkey IN (${placeholders})
-        ORDER BY id ASC
+        ORDER BY id ${descending ? "DESC" : "ASC"}
       `,
       );
       for (const row of statement.iterate(
@@ -806,10 +820,10 @@ export class SqliteCoordinatorStorage implements CoordinatorStorage {
       return;
     }
 
-    for (const row of this.iterateAllKeyPackagesStatement.iterate(
-      afterSequence,
-      beforeSequence,
-    )) {
+    const statement = descending
+      ? this.iterateAllKeyPackagesDescendingStatement
+      : this.iterateAllKeyPackagesStatement;
+    for (const row of statement.iterate(afterSequence, beforeSequence)) {
       yield this.mapKeyPackageMetadataRow(row);
     }
   }

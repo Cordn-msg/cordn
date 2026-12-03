@@ -228,9 +228,10 @@ describe("CoordinatorAdapter", () => {
       listed.structuredContent.keyPackages.map((entry) => entry.pk),
     ).toEqual([alice.actor.stablePubkey, bob.actor.stablePubkey]);
 
+    // Bounded reads are newest-first; the legacy full list stays ascending.
     const firstPage = adapter.listAvailableKeyPackages({ limit: 1 });
     expect(firstPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
-      "kp-ref-alice",
+      "kp-ref-bob",
     );
     // Cursors are opaque storage sequences, not key package refs.
     expect(firstPage.structuredContent.next?.cursor).toMatch(/^\d+:\d+$/);
@@ -246,7 +247,7 @@ describe("CoordinatorAdapter", () => {
       ...firstPage.structuredContent.next,
     });
     expect(secondPage.structuredContent.keyPackages[0]?.kp_ref).toBe(
-      "kp-ref-bob",
+      "kp-ref-alice",
     );
     expect(secondPage.structuredContent.next).toBeUndefined();
 
@@ -342,7 +343,7 @@ describe("CoordinatorAdapter", () => {
     });
     expect(
       firstPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
-    ).toEqual(["kp-alice-search-1", "kp-bob-search"]);
+    ).toEqual(["kp-alice-search-2", "kp-bob-search"]);
     expect(firstPage.structuredContent.next?.search).toEqual([
       alice.actor.stablePubkey,
       bob.actor.stablePubkey,
@@ -353,7 +354,7 @@ describe("CoordinatorAdapter", () => {
     });
     expect(
       secondPage.structuredContent.keyPackages.map((entry) => entry.kp_ref),
-    ).toEqual(["kp-alice-search-2"]);
+    ).toEqual(["kp-alice-search-1"]);
     expect(secondPage.structuredContent.next).toBeUndefined();
 
     expect(() =>

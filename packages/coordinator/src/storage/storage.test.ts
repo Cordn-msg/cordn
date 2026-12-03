@@ -191,6 +191,28 @@ describe.each<StorageFixture>([
       ),
     ).toEqual([secondRecord.keyPackageRef]);
 
+    const descendingFirstPage = [
+      ...coordinator.iterateAllKeyPackages(
+        0,
+        secondRecord.sequence! + 1,
+        undefined,
+        true,
+      ),
+    ].slice(0, 1);
+    expect(descendingFirstPage.map((record) => record.keyPackageRef)).toEqual([
+      secondRecord.keyPackageRef,
+    ]);
+    expect(
+      [
+        ...coordinator.iterateAllKeyPackages(
+          0,
+          descendingFirstPage[0]!.sequence,
+          undefined,
+          true,
+        ),
+      ].map((record) => record.keyPackageRef),
+    ).toEqual([firstRecord.keyPackageRef]);
+
     const consumedFirst = coordinator.consumeKeyPackage(stablePubkey);
     const consumedSecond = coordinator.consumeKeyPackage(secondKeyPackageRef);
     const consumedEmpty = coordinator.consumeKeyPackage(stablePubkey);
@@ -1662,6 +1684,30 @@ describe.each<StorageFixture>([
         ),
       ].map((record) => record.keyPackageRef),
     ).toEqual([aliceRefs[1]]);
+
+    // The filtered production SQLite path must page downward as well: newest
+    // Alice package first, then older ones with the upper bound moving down.
+    const newestFirst = [
+      ...coordinator.iterateAllKeyPackages(
+        0,
+        all.at(-1)!.sequence! + 1,
+        [alice.stablePubkey],
+        true,
+      ),
+    ];
+    expect(newestFirst.map((record) => record.keyPackageRef)).toEqual(
+      [...aliceRefs].reverse(),
+    );
+    expect(
+      [
+        ...coordinator.iterateAllKeyPackages(
+          0,
+          newestFirst[0]!.sequence!,
+          [alice.stablePubkey],
+          true,
+        ),
+      ].map((record) => record.keyPackageRef),
+    ).toEqual([...aliceRefs].reverse().slice(1));
 
     // Removing the cursor row must not shift the filtered window.
     coordinator.removeKeyPackage(all[0]!.keyPackageRef);
