@@ -630,11 +630,15 @@ export class CoordinatorAdapter {
         ? this.coordinator.getLastKeyPackageSequence() + 1
         : undefined,
     );
+    // Bounded reads are newest-first: the latest key packages are the ones a
+    // person can actually be invited with. Legacy no-limit responses keep
+    // their ascending storage order.
     const result = page.collect(
       this.coordinator.iterateAllKeyPackages(
         cursor.afterSequence,
         cursor.beforeSequence,
         search,
+        true,
       ),
       mapAvailableKeyPackage,
     );
@@ -647,10 +651,9 @@ export class CoordinatorAdapter {
           ? {
               next: {
                 ...(search ? { search } : {}),
-                cursor: encodeStorageRecordCursor(
-                  result.last,
-                  cursor.beforeSequence,
-                ),
+                // Descending pages move the exclusive upper bound down; the
+                // lower bound stays at 0.
+                cursor: encodeStorageCursor(0, result.last.sequence!),
                 limit: input.limit,
               },
             }

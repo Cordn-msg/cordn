@@ -266,11 +266,13 @@ export class Coordinator {
     afterSequence?: number,
     beforeSequence?: number,
     stablePubkeys?: readonly string[],
+    descending?: boolean,
   ): Iterable<PublishedKeyPackageMetadata> {
     return this.storage.iterateAllKeyPackages(
       afterSequence,
       beforeSequence,
       stablePubkeys,
+      descending,
     );
   }
 
