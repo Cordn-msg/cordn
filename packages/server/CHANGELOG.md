@@ -1,5 +1,18 @@
 # @cordn/server
 
+## 0.6.2
+
+### Patch Changes
+
+- Deploy `@noble/hashes` with the server image.
+
+  `@cordn/core` began importing it for pubkey normalization, but the runtime image
+  ships only the server's own production dependencies. Workspace hoisting hid the
+  gap locally, so the published image crash-looped on
+  `Cannot find package '@noble/hashes'` before it could open storage. The
+  dependency is now declared, and `pnpm run build` fails when the bundle imports a
+  package the server does not deploy.
+
 ## 0.6.1
 
 ### Patch Changes

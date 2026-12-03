@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "pnpm run server:start",
-    "build": "esbuild ./packages/server/src/main.ts --bundle --outdir=./dist --target=node22 --format=esm --packages=external",
+    "build": "esbuild ./packages/server/src/main.ts --bundle --outdir=./dist --target=node22 --format=esm --packages=external && node ./scripts/check-bundle-deps.mjs",
     "build:cli": "pnpm --filter @cordn/cli run build",
     "build:all": "pnpm run build && pnpm run build:cli",
     "pack:cli": "pnpm --filter @cordn/cli run pack:check",

@@ -124,6 +124,9 @@ importers:
       '@cordn/core':
         specifier: workspace:*
         version: link:../core
+      '@noble/hashes':
+        specifier: 2.2.0
+        version: 2.2.0
       '@scure/base':
         specifier: ^2.2.0
         version: 2.2.0
