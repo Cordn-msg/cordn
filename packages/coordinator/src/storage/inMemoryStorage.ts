@@ -74,6 +74,7 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
     afterSequence = 0,
     beforeSequence = Number.POSITIVE_INFINITY,
     stablePubkeys?: readonly string[],
+    descending = false,
   ): Iterable<PublishedKeyPackageMetadata> {
     const identities = stablePubkeys && new Set(stablePubkeys);
     const records: PublishedKeyPackageRecord[] = [];
@@ -83,7 +84,9 @@ export class InMemoryCoordinatorStorage implements CoordinatorStorage {
       }
       records.push(...keyPackages);
     }
-    records.sort((a, b) => a.sequence! - b.sequence!);
+    records.sort((a, b) =>
+      descending ? b.sequence! - a.sequence! : a.sequence! - b.sequence!,
+    );
     for (const record of records) {
       if (
         record.sequence! > afterSequence &&

@@ -70,6 +70,7 @@ export interface CoordinatorStorage {
     afterSequence?: number,
     beforeSequence?: number,
     stablePubkeys?: readonly string[],
+    descending?: boolean,
   ): Iterable<PublishedKeyPackageMetadata>;
   getLastKeyPackageSequence(): number;
   getKeyPackage(keyPackageRef: string): PublishedKeyPackageRecord | null;
