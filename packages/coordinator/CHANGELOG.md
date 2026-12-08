@@ -1,5 +1,11 @@
 # @cordn/coordinator
 
+## 0.6.2
+
+### Patch Changes
+
+- 3ef500e: Return bounded `kp_list` pages newest-first, so a client that asks for the latest key packages gets the ones people can actually be invited with. Legacy no-limit responses keep their ascending storage order, and descending continuations page downward from the last returned sequence.
+
 ## 0.6.1
 
 ### Patch Changes
