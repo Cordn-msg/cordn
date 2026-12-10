@@ -17,6 +17,7 @@ export type {
   CreateGroupOptions,
   GroupSessionState,
   KeyPackageSummary,
+  SendMessageOptions,
   SessionStatus,
   StoredKeyPackage,
   StoredMessage,

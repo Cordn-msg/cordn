@@ -91,6 +91,58 @@ describe("CliSession", () => {
     }
   });
 
+  test("carries the envelope kind and tags a sender passes to sendMessage", async () => {
+    const relayHub = new MockRelayHub();
+    const serverSigner = new PrivateKeySigner();
+    const serverPubkey = await serverSigner.getPublicKey();
+    const server = await connectServer({
+      signer: serverSigner,
+      relayHandler: relayHub.createRelayHandler(),
+    });
+
+    try {
+      const alice = new CliSession({
+        serverPubkey,
+        relayHandler: relayHub.createRelayHandler(),
+      });
+      const bob = new CliSession({
+        serverPubkey,
+        relayHandler: relayHub.createRelayHandler(),
+      });
+      sessions.push(alice, bob);
+
+      await alice.generateKeyPackage("alice-main");
+      await bob.generateKeyPackage("bob-main");
+
+      await alice.createGroup("demo", { keyPackageAlias: "alice-main" });
+      const invitation = await alice.addMember("demo", bob.stablePubkey);
+      await alice.syncGroup("demo");
+
+      await bob.fetchWelcomes();
+      await bob.acceptWelcome(invitation.keyPackageReference, "demo");
+
+      const chat = await alice.sendMessage("demo", "hello bob");
+      expect(chat.kind).toBe(9);
+      expect(chat.tags).toEqual([]);
+
+      const target = chat.id;
+      const reaction = await alice.sendMessage("demo", "+", {
+        kind: 7,
+        tags: [["e", target]],
+      });
+      expect(reaction.kind).toBe(7);
+      expect(reaction.tags).toEqual([["e", target]]);
+
+      const synced = await bob.syncGroup("demo");
+      expect(synced.map((message) => message.kind)).toEqual([9, 7]);
+      expect(synced.at(-1)?.content).toBe("+");
+      expect(synced.at(-1)?.tags).toEqual([["e", target]]);
+      expect(synced.at(-1)?.sender).toBe(alice.stablePubkey);
+    } finally {
+      await server.transport.close();
+    }
+  });
+
   test("a restored snapshot acks an accepted welcome instead of re-accepting it", async () => {
     const relayHub = new MockRelayHub();
     const serverSigner = new PrivateKeySigner();
