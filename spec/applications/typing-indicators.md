@@ -11,7 +11,7 @@ This document defines typing indicators for `cordn` groups as an application pro
 ### 1. Overview
 
 - A typing indicator is advisory and lossy. It MUST NOT carry correctness-critical meaning.
-- Typing uses live-signal kind `20001` with `g` and `state` tags. There is no session tag; typing state is member-level within a group.
+- Typing uses live-signal kind `20001` with a `state` tag. There is no session tag or group tag; group association follows live-signals. Typing state is member-level within a group.
 - Receivers derive typing state from live `start` signals and local receipt time. An explicit `stop` clears it immediately; if `stop` is lost or omitted, the local lease expires.
 - Envelope format, sealing, signatures, coordinator methods, live frames, and generic heartbeat/lease mechanics are defined by [`live-signals.md`](live-signals.md) and [`spec/03.md`](../03.md).
 
@@ -21,9 +21,10 @@ A typing signal is a live-signal envelope with:
 
 - `kind`: `20001`
 - `tags`:
-  - `["g", "<gid>"]` — present exactly once and equal to the delivery frame's `gid`, as required by live-signals.
   - `["state", "start"]` or `["state", "stop"]` — present exactly once with exactly two elements.
 - `content`: unused. Senders SHOULD use an empty string; receivers MUST ignore it.
+
+Group association comes from the live frame's `gid`, the current-epoch sealing key, and the signed content; typing signals carry no group tag.
 
 `start` establishes or renews the member's typing state. `stop` clears it immediately. Typing signals carry no session identifier; an unknown extra tag MAY be ignored. A typing signal with malformed or missing required tags is rejected or ignored.
 
@@ -68,7 +69,7 @@ Typing indicators are member-level, not device-level. Multiple devices of one me
 Implementations MUST agree on:
 
 - kind `20001`
-- required tags `g` (live-signals group binding) and `state` with values `start` and `stop`
+- required tag `state` with values `start` and `stop`
 - member-level typing state with local receipt-time leases, best-effort `stop` clearing, and lease expiry fallback
 - no persistence, replay, cursor movement, or coordinator-side typing state; all envelope, sealing, signature, and fanout behavior follows [`live-signals.md`](live-signals.md)
 
