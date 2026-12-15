@@ -9,9 +9,11 @@ export type { CoordinatorOptions } from "./coordinator.ts";
 export type {
   FetchGroupMessagesInput,
   GroupMessageRecord,
+  LiveGroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
   PostGroupMessageInput,
+  PostLiveGroupMessageInput,
   PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,

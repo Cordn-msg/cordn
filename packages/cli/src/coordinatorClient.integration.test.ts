@@ -685,4 +685,101 @@ describe("CvmMlsDeliveryServiceClient integration flow", () => {
       await serverB.transport.close();
     }
   });
+
+  test("streams live signals end to end alongside durable messages", async () => {
+    const relayHub = new MockRelayHub();
+    const serverSigner = new PrivateKeySigner();
+    const serverPubkey = await serverSigner.getPublicKey();
+    const server = await connectServer({
+      signer: serverSigner,
+      relayHandler: relayHub.createRelayHandler(),
+    });
+
+    try {
+      const alice = createActor("live-alice");
+      const bob = createActor("live-bob");
+      const aliceClient = await createClient({
+        privateKey: alice.secretKey,
+        serverPubkey,
+        relayHandler: relayHub.createRelayHandler(),
+      });
+      const bobClient = await createClient({
+        privateKey: bob.secretKey,
+        serverPubkey,
+        relayHandler: relayHub.createRelayHandler(),
+      });
+      clients.push(aliceClient, bobClient);
+
+      const gid = "live-signal-e2e";
+      const subscription = await bobClient.SubscribeManyGroupMessages({
+        groups: [{ gid }],
+        include_live: true,
+      });
+      void subscription.result.catch(() => undefined);
+      const iterator = subscription.stream[Symbol.asyncIterator]();
+
+      // A durable record confirms the subscription is registered and live.
+      const durable = await aliceClient.PostGroupMessage({
+        gid,
+        msg_64: encodeBase64(Uint8Array.of(1)),
+      });
+      const first = await iterator.next();
+      expect(first.done).toBe(false);
+      if (first.done) throw new Error("Subscription ended before replay");
+      expect(first.value).toMatchObject({
+        gid,
+        cursor: durable.cursor,
+        msg_64: encodeBase64(Uint8Array.of(1)),
+      });
+
+      const batch = await aliceClient.PostLiveGroupMessages({
+        signals: [
+          { gid, msg_64: encodeBase64(Uint8Array.of(7)) },
+          { gid, msg_64: encodeBase64(Uint8Array.of(8)) },
+        ],
+      });
+      const liveBatch = await iterator.next();
+      expect(liveBatch.done).toBe(false);
+      if (liveBatch.done)
+        throw new Error("Subscription ended before live batch");
+      expect(liveBatch.value).toEqual({
+        live: true,
+        gid,
+        msg_64: encodeBase64(Uint8Array.of(7)),
+        at: batch.signals[0]!.at,
+      });
+      expect(batch.signals.every((s) => s.at === batch.signals[0]!.at)).toBe(
+        true,
+      );
+      const liveBatchSecond = await iterator.next();
+      expect(liveBatchSecond.done).toBe(false);
+      if (liveBatchSecond.done)
+        throw new Error("Subscription ended before second live frame");
+      expect(liveBatchSecond.value).toEqual({
+        live: true,
+        gid,
+        msg_64: encodeBase64(Uint8Array.of(8)),
+        at: batch.signals[1]!.at,
+      });
+
+      const single = await aliceClient.PostLiveGroupMessage({
+        gid,
+        msg_64: encodeBase64(Uint8Array.of(9)),
+      });
+      const liveSingle = await iterator.next();
+      expect(liveSingle.done).toBe(false);
+      if (liveSingle.done)
+        throw new Error("Subscription ended before live frame");
+      expect(liveSingle.value).toEqual({
+        live: true,
+        gid,
+        msg_64: encodeBase64(Uint8Array.of(9)),
+        at: single.at,
+      });
+
+      await subscription.abort("test complete");
+    } finally {
+      await server.transport.close();
+    }
+  });
 });

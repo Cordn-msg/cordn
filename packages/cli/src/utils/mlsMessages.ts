@@ -1,7 +1,6 @@
 import {
   createApplicationMessage,
   encode,
-  mlsExporter,
   mlsMessageDecoder,
   mlsMessageEncoder,
   processMessage,
@@ -9,8 +8,7 @@ import {
   type IncomingMessageCallback,
   type ClientState,
 } from "ts-mls";
-import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
-import { concatBytes, randomBytes } from "@noble/ciphers/utils.js";
+import { openGroupPayload, sealGroupPayload } from "@cordn/core";
 
 import {
   encodeCordnMessageEvent,
@@ -88,18 +86,11 @@ export async function encryptGroupPayload(params: {
   serializedMlsMessage: Uint8Array;
 }): Promise<{ encryptedBase64: string }> {
   const cipherSuite = await getCliCiphersuite();
-  const key = await mlsExporter(
-    params.state.keySchedule.exporterSecret,
-    "cordn",
-    encoder.encode("group-payload"),
-    32,
+  const encryptedBase64 = await sealGroupPayload({
+    state: params.state,
     cipherSuite,
-  );
-  const nonce = randomBytes(12);
-  const ciphertext = chacha20poly1305(key, nonce, new Uint8Array(0)).encrypt(
-    params.serializedMlsMessage,
-  );
-  const encryptedBase64 = encodeBase64(concatBytes(nonce, ciphertext));
+    plaintext: params.serializedMlsMessage,
+  });
   return { encryptedBase64 };
 }
 
@@ -112,21 +103,11 @@ export async function decryptGroupPayload(params: {
   encryptedBase64: string;
 }): Promise<{ serializedMlsMessage: Uint8Array }> {
   const cipherSuite = await getCliCiphersuite();
-  const payload = decodeBase64(params.encryptedBase64);
-  const nonce = payload.subarray(0, 12);
-  const ciphertext = payload.subarray(12);
-  const key = await mlsExporter(
-    params.state.keySchedule.exporterSecret,
-    "cordn",
-    encoder.encode("group-payload"),
-    32,
+  const serializedMlsMessage = await openGroupPayload({
+    state: params.state,
     cipherSuite,
-  );
-  const serializedMlsMessage = chacha20poly1305(
-    key,
-    nonce,
-    new Uint8Array(0),
-  ).decrypt(ciphertext);
+    payloadBase64: params.encryptedBase64,
+  });
   return { serializedMlsMessage };
 }
 

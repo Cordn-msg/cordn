@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { type ClientState } from "ts-mls";
 
 import { assertCanAdministerGroup } from "./adminPolicy.ts";
@@ -42,7 +43,18 @@ import {
   type AvailableKeyPackage as ContractAvailableKeyPackage,
   type FetchGroupMessagesOutput,
   type ListAvailableKeyPackagesOutput,
+  LIVE_SIGNAL_KIND_CALL,
+  LIVE_SIGNAL_KIND_PRESENCE,
+  LIVE_SIGNAL_KIND_TYPING,
+  type LiveGroupMessage,
+  type LiveSignalInput,
+  type LiveSignalSnapshot,
+  LiveSignalState,
+  MAX_COORDINATOR_LIVE_BATCH_SIGNALS,
+  openLiveSignal,
+  signLiveSignal,
 } from "@cordn/core";
+import type { cordnClient } from "./coordinatorClient.ts";
 import { CoordinatorClientRegistry } from "./coordinatorRegistry.ts";
 import { ingestGroupMessages } from "./groupSync.ts";
 import type { FetchManyPendingJoinRequestsOutput } from "@cordn/core";
@@ -156,6 +168,34 @@ export type GroupEvent =
       error?: string;
     };
 
+export interface LiveSignalEvent {
+  groupAlias: string;
+  live: LiveSignalSnapshot;
+}
+
+const LIVE_PRESENCE_HEARTBEAT_MS = 30_000;
+const LIVE_TYPING_HEARTBEAT_MS = 10_000;
+
+function jitteredDelay(baseMs: number): number {
+  return Math.round(baseMs * (0.9 + Math.random() * 0.2));
+}
+
+function withTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref?.();
+    void promise
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+  });
+}
+
 export interface CliSessionSnapshot {
   version: 1;
   privateKey: string;
@@ -225,6 +265,36 @@ export class CliSession {
   private readonly groupIdDecoder = new TextDecoder();
   private readonly watchHandles = new Map<string, GroupWatchHandle>();
   private readonly groupEventListeners = new Set<(event: GroupEvent) => void>();
+  private readonly liveEventListeners = new Set<
+    (event: LiveSignalEvent) => void
+  >();
+  private readonly liveStates = new Map<string, LiveSignalState>();
+  private readonly activeCalls = new Map<string, Set<string>>();
+  private readonly activeTyping = new Set<string>();
+  private readonly presenceTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly typingTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly expiryTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly pendingLiveBatches = new Map<
+    cordnClient,
+    {
+      entries: Array<{
+        items: Array<{ gid: string; msg_64: string }>;
+        resolve: () => void;
+        reject: (error: unknown) => void;
+      }>;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private readonly liveSessionId = randomUUID();
   private readonly groupOperations = new Map<string, Promise<void>>();
 
   constructor(options: CliSessionOptions = {}) {
@@ -471,6 +541,101 @@ export class CliSession {
     return () => {
       this.groupEventListeners.delete(listener);
     };
+  }
+
+  onLiveEvent(listener: (event: LiveSignalEvent) => void): () => void {
+    this.liveEventListeners.add(listener);
+    return () => {
+      this.liveEventListeners.delete(listener);
+    };
+  }
+
+  getLiveState(groupAlias: string): LiveSignalSnapshot {
+    this.getGroup(groupAlias);
+    const state = this.liveStates.get(groupAlias);
+    if (!state) return { members: {}, callParticipants: {} };
+    state.expire(Date.now());
+    return state.snapshot(Date.now());
+  }
+
+  async setTyping(groupAlias: string, active: boolean): Promise<void> {
+    const group = this.getGroup(groupAlias);
+    this.assertGroupIsActive(group);
+    if (active) {
+      await this.sendLiveSignals(
+        group,
+        [
+          {
+            kind: LIVE_SIGNAL_KIND_TYPING,
+            session: this.liveSessionId,
+            state: "start",
+          },
+        ],
+        { catchUp: true },
+      );
+      this.activeTyping.add(groupAlias);
+      this.scheduleTypingHeartbeat(groupAlias);
+      return;
+    }
+    this.activeTyping.delete(groupAlias);
+    this.clearTimer(this.typingTimers, groupAlias);
+    await this.sendLiveSignals(
+      group,
+      [
+        {
+          kind: LIVE_SIGNAL_KIND_TYPING,
+          session: this.liveSessionId,
+          state: "stop",
+        },
+      ],
+      { catchUp: true },
+    );
+  }
+
+  async joinCall(groupAlias: string, callId: string): Promise<void> {
+    const group = this.getGroup(groupAlias);
+    this.assertGroupIsActive(group);
+    let calls = this.activeCalls.get(groupAlias);
+    if (!calls) {
+      calls = new Set();
+      this.activeCalls.set(groupAlias, calls);
+    }
+    calls.add(callId);
+    try {
+      await this.sendLiveSignals(
+        group,
+        [
+          {
+            kind: LIVE_SIGNAL_KIND_CALL,
+            session: this.liveSessionId,
+            call: callId,
+            state: "join",
+          },
+        ],
+        { catchUp: true },
+      );
+    } catch (error) {
+      calls.delete(callId);
+      throw error;
+    }
+  }
+
+  async leaveCall(groupAlias: string, callId: string): Promise<void> {
+    const group = this.getGroup(groupAlias);
+    this.assertGroupIsActive(group);
+    this.activeCalls.get(groupAlias)?.delete(callId);
+    await this.sendLiveSignals(
+      group,
+      [
+        {
+          kind: LIVE_SIGNAL_KIND_CALL,
+          session: this.liveSessionId,
+          call: callId,
+          state: "leave",
+        },
+      ],
+      { catchUp: true },
+    );
   }
 
   getWatchStatus(groupAlias: string): GroupWatchStatus | "idle" {
@@ -1205,6 +1370,9 @@ export class CliSession {
       status: "connecting",
     });
 
+    this.clearLiveTimers(groupAlias);
+    this.liveStates.delete(groupAlias);
+
     const watch = runGroupWatch({
       client: this.getGroupClient(group),
       groupId,
@@ -1227,17 +1395,24 @@ export class CliSession {
             this.emitMessageEvent(groupAlias, result.received, result.issues);
           });
         },
+        onLive: async (frame) => {
+          await this.handleLiveFrame(groupAlias, groupId, frame).catch(
+            () => undefined,
+          );
+        },
       },
     });
 
     let task!: Promise<void>;
     task = watch.task
       .then(() => {
+        this.clearLiveTimers(groupAlias);
         if (this.watchHandles.get(groupAlias)?.task === task) {
           this.setWatchStatus(groupAlias, "errored", "watch stream ended");
         }
       })
       .catch((error) => {
+        this.clearLiveTimers(groupAlias);
         const reason = error instanceof Error ? error.message : String(error);
         this.setWatchStatus(groupAlias, "errored", reason);
         rejectReady(error);
@@ -1253,6 +1428,7 @@ export class CliSession {
       handle.task = task;
     }
     await ready;
+    await this.startLivePresence(groupAlias);
   }
 
   async unwatchGroup(groupAlias: string): Promise<void> {
@@ -1261,6 +1437,14 @@ export class CliSession {
       return;
     }
 
+    this.clearLiveTimers(groupAlias);
+    // Best-effort: never block teardown on an unreachable coordinator.
+    if (handle.status === "watching") {
+      await withTimeout(this.sendLiveOffline(groupAlias), 500);
+    }
+    this.activeTyping.delete(groupAlias);
+    this.activeCalls.delete(groupAlias);
+    this.liveStates.delete(groupAlias);
     this.watchHandles.delete(groupAlias);
     await handle.abort("user requested stop").catch(() => undefined);
     await handle.task.catch(() => undefined);
@@ -2406,6 +2590,323 @@ export class CliSession {
 
     group.syncIssues.splice(previousIssueCount, added.length, ...unsuppressed);
     return unsuppressed;
+  }
+
+  private getOrCreateLiveState(groupAlias: string): LiveSignalState {
+    let state = this.liveStates.get(groupAlias);
+    if (!state) {
+      state = new LiveSignalState({ localPubkey: this.stablePubkey });
+      this.liveStates.set(groupAlias, state);
+    }
+    return state;
+  }
+
+  private async sealLiveSignalItems(
+    group: GroupSessionState,
+    signals: LiveSignalInput[],
+  ): Promise<Array<{ gid: string; msg_64: string }>> {
+    const cipherSuite = await getCliCiphersuite();
+    const gid = this.deriveGroupId(group.state);
+    const items: Array<{ gid: string; msg_64: string }> = [];
+    for (const signal of signals) {
+      const sealed = await signLiveSignal({
+        state: group.state,
+        cipherSuite,
+        gid,
+        pubkey: this.stablePubkey,
+        signal,
+      });
+      items.push({ gid, msg_64: sealed.msgBase64 });
+    }
+    return items;
+  }
+
+  private async sendLiveSignals(
+    group: GroupSessionState,
+    signals: LiveSignalInput[],
+    options: { catchUp?: boolean } = {},
+  ): Promise<void> {
+    if (signals.length === 0) return;
+    await this.runGroupOperation(group.alias, async () => {
+      if (options.catchUp) {
+        await this.catchUpGroupIfNeeded(group);
+      }
+      this.assertGroupIsActive(group);
+      const items = await this.sealLiveSignalItems(group, signals);
+      await this.enqueueLiveSignals(this.getGroupClient(group), items);
+    });
+  }
+
+  private enqueueLiveSignals(
+    client: cordnClient,
+    items: Array<{ gid: string; msg_64: string }>,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let batch = this.pendingLiveBatches.get(client);
+      if (!batch) {
+        batch = {
+          entries: [],
+          timer: setTimeout(() => {
+            void this.flushLiveSignals(client);
+          }, 0),
+        };
+        this.pendingLiveBatches.set(client, batch);
+      }
+      batch.entries.push({ items, resolve, reject });
+    });
+  }
+
+  private async flushLiveSignals(client: cordnClient): Promise<void> {
+    const batch = this.pendingLiveBatches.get(client);
+    if (!batch) return;
+    this.pendingLiveBatches.delete(client);
+
+    const chunks: (typeof batch.entries)[] = [];
+    let chunk: typeof batch.entries = [];
+    let count = 0;
+    for (const entry of batch.entries) {
+      if (
+        count > 0 &&
+        count + entry.items.length > MAX_COORDINATOR_LIVE_BATCH_SIGNALS
+      ) {
+        chunks.push(chunk);
+        chunk = [];
+        count = 0;
+      }
+      chunk.push(entry);
+      count += entry.items.length;
+    }
+    if (chunk.length > 0) chunks.push(chunk);
+
+    for (const chunkEntries of chunks) {
+      try {
+        await client.PostLiveGroupMessages({
+          signals: chunkEntries.flatMap((entry) => entry.items),
+        });
+        for (const entry of chunkEntries) entry.resolve();
+      } catch (error) {
+        for (const entry of chunkEntries) entry.reject(error);
+      }
+    }
+  }
+
+  private async startLivePresence(groupAlias: string): Promise<void> {
+    const group = this.getGroup(groupAlias);
+    const signals: LiveSignalInput[] = [
+      {
+        kind: LIVE_SIGNAL_KIND_PRESENCE,
+        session: this.liveSessionId,
+        state: "online",
+      },
+    ];
+    if (this.activeTyping.has(groupAlias)) {
+      signals.push({
+        kind: LIVE_SIGNAL_KIND_TYPING,
+        session: this.liveSessionId,
+        state: "start",
+      });
+    }
+    for (const call of this.activeCalls.get(groupAlias) ?? []) {
+      signals.push({
+        kind: LIVE_SIGNAL_KIND_CALL,
+        session: this.liveSessionId,
+        call,
+        state: "join",
+      });
+    }
+    try {
+      await this.sendLiveSignals(group, signals);
+    } catch {
+      // Presence is advisory; the heartbeat retries while watching.
+    }
+    this.schedulePresenceHeartbeat(groupAlias);
+  }
+
+  private async sendLiveOffline(groupAlias: string): Promise<void> {
+    const group = this.getGroup(groupAlias);
+    const signals: LiveSignalInput[] = [];
+    if (this.activeTyping.has(groupAlias)) {
+      signals.push({
+        kind: LIVE_SIGNAL_KIND_TYPING,
+        session: this.liveSessionId,
+        state: "stop",
+      });
+    }
+    for (const call of this.activeCalls.get(groupAlias) ?? []) {
+      signals.push({
+        kind: LIVE_SIGNAL_KIND_CALL,
+        session: this.liveSessionId,
+        call,
+        state: "leave",
+      });
+    }
+    signals.push({
+      kind: LIVE_SIGNAL_KIND_PRESENCE,
+      session: this.liveSessionId,
+      state: "offline",
+    });
+    // Teardown is best-effort and must not wait on the group lock: a dead
+    // coordinator would otherwise wedge the watch loop behind an offline post.
+    const items = await this.sealLiveSignalItems(group, signals);
+    await this.getGroupClient(group).PostLiveGroupMessages({ signals: items });
+  }
+
+  private isLiveWatching(groupAlias: string): boolean {
+    return this.watchHandles.get(groupAlias)?.status === "watching";
+  }
+
+  private schedulePresenceHeartbeat(groupAlias: string): void {
+    this.clearTimer(this.presenceTimers, groupAlias);
+    if (!this.isLiveWatching(groupAlias)) return;
+    const timer = setTimeout(() => {
+      this.presenceTimers.delete(groupAlias);
+      if (!this.isLiveWatching(groupAlias)) return;
+      void (async () => {
+        const group = this.getGroup(groupAlias);
+        const signals: LiveSignalInput[] = [
+          {
+            kind: LIVE_SIGNAL_KIND_PRESENCE,
+            session: this.liveSessionId,
+            state: "online",
+          },
+        ];
+        if (this.activeTyping.has(groupAlias)) {
+          signals.push({
+            kind: LIVE_SIGNAL_KIND_TYPING,
+            session: this.liveSessionId,
+            state: "start",
+          });
+        }
+        for (const call of this.activeCalls.get(groupAlias) ?? []) {
+          signals.push({
+            kind: LIVE_SIGNAL_KIND_CALL,
+            session: this.liveSessionId,
+            call,
+            state: "join",
+          });
+        }
+        await this.sendLiveSignals(group, signals);
+      })()
+        .catch(() => undefined)
+        .finally(() => this.schedulePresenceHeartbeat(groupAlias));
+    }, jitteredDelay(LIVE_PRESENCE_HEARTBEAT_MS));
+    timer.unref?.();
+    this.presenceTimers.set(groupAlias, timer);
+  }
+
+  private scheduleTypingHeartbeat(groupAlias: string): void {
+    this.clearTimer(this.typingTimers, groupAlias);
+    if (
+      !this.activeTyping.has(groupAlias) ||
+      !this.isLiveWatching(groupAlias)
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.typingTimers.delete(groupAlias);
+      if (
+        !this.activeTyping.has(groupAlias) ||
+        !this.isLiveWatching(groupAlias)
+      ) {
+        return;
+      }
+      void (async () => {
+        const group = this.getGroup(groupAlias);
+        await this.sendLiveSignals(group, [
+          {
+            kind: LIVE_SIGNAL_KIND_TYPING,
+            session: this.liveSessionId,
+            state: "start",
+          },
+        ]);
+      })()
+        .catch(() => undefined)
+        .finally(() => this.scheduleTypingHeartbeat(groupAlias));
+    }, jitteredDelay(LIVE_TYPING_HEARTBEAT_MS));
+    timer.unref?.();
+    this.typingTimers.set(groupAlias, timer);
+  }
+
+  private async handleLiveFrame(
+    groupAlias: string,
+    groupId: string,
+    frame: LiveGroupMessage,
+  ): Promise<void> {
+    if (frame.gid !== groupId) return;
+    let changed = false;
+    await this.runGroupOperation(groupAlias, async () => {
+      const group = this.getGroup(groupAlias);
+      if (group.status === "removed") return;
+      const cipherSuite = await getCliCiphersuite();
+      let signal;
+      try {
+        signal = await openLiveSignal({
+          state: group.state,
+          cipherSuite,
+          msgBase64: frame.msg_64,
+          gid: frame.gid,
+        });
+      } catch {
+        return;
+      }
+      if (!signal) return;
+      const state = this.getOrCreateLiveState(groupAlias);
+      changed = state.apply(signal, Date.now());
+      if (changed) {
+        this.scheduleLiveExpiry(groupAlias);
+      }
+    });
+    if (changed) this.emitLiveEvent(groupAlias);
+  }
+
+  private scheduleLiveExpiry(groupAlias: string): void {
+    this.clearTimer(this.expiryTimers, groupAlias);
+    const state = this.liveStates.get(groupAlias);
+    if (!state) return;
+    const now = Date.now();
+    state.expire(now);
+    const next = state.nextExpiryAt();
+    if (next === undefined) return;
+    const timer = setTimeout(
+      () => {
+        this.expiryTimers.delete(groupAlias);
+        const state = this.liveStates.get(groupAlias);
+        if (!state) return;
+        if (state.expire(Date.now())) {
+          this.emitLiveEvent(groupAlias);
+        }
+        this.scheduleLiveExpiry(groupAlias);
+      },
+      Math.max(0, next - now),
+    );
+    timer.unref?.();
+    this.expiryTimers.set(groupAlias, timer);
+  }
+
+  private emitLiveEvent(groupAlias: string): void {
+    const state = this.liveStates.get(groupAlias);
+    const snapshot = state
+      ? state.snapshot(Date.now())
+      : { members: {}, callParticipants: {} };
+    const event: LiveSignalEvent = { groupAlias, live: snapshot };
+    for (const listener of this.liveEventListeners) listener(event);
+  }
+
+  private clearTimer(
+    timers: Map<string, ReturnType<typeof setTimeout>>,
+    groupAlias: string,
+  ): void {
+    const timer = timers.get(groupAlias);
+    if (timer) {
+      clearTimeout(timer);
+      timers.delete(groupAlias);
+    }
+  }
+
+  private clearLiveTimers(groupAlias: string): void {
+    this.clearTimer(this.presenceTimers, groupAlias);
+    this.clearTimer(this.typingTimers, groupAlias);
+    this.clearTimer(this.expiryTimers, groupAlias);
   }
 
   private setWatchStatus(
