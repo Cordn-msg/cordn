@@ -62,6 +62,7 @@ struct {
 - `coordinator` is the coordinator public key as 32 raw bytes, lowercase hex in textual and API representations.
 - `relay_urls` lists relays where that coordinator is reachable and MUST contain valid UTF-8 URLs.
 - `strands` is encoded as concatenated `BraidStrand` entries. Each entry carries its own variable-length fields, so entries are self-delimiting in order.
+- A `retired` strand is never contacted, so its locator is meaningless. Encoders SHOULD write a zeroed `coordinator` and an empty `relay_urls` for retired entries; decoders MUST accept them and MUST NOT rely on a retired entry's locator.
 
 #### 2.3 Versioning
 
@@ -74,7 +75,7 @@ struct {
 - `braid_id` is an opaque, non-empty identifier chosen once when the braid is created. It is stable for the life of the braid and MUST NOT be derived from a strand `gid`, a coordinator public key, or other routing data. Implementations SHOULD randomly generate at least 128 bits of it.
 - Each `BraidStrand` names one strand: its delivery group identifier `gid` (opaque, per [`spec/03.md`](../03.md) §2), the coordinator that serves it, the coordinator's relay hints, and its state.
 - `active` strands are part of the chat and accept traffic.
-- `retired` strands remain part of the braid's history but receive nothing new (§6).
+- `retired` strands remain part of the braid's history but receive nothing new (§6). Their entries carry only a meaningful `gid` and `state`.
 - Every strand of a braid carries a copy of the configuration. A strand's copy is trusted for **its own entry** (the entry whose `gid` equals the strand's gid): its coordinator, relays and state. Entries naming other strands are discovery hints.
 - Only entities permitted to update that strand's group metadata may write the configuration in its metadata. This document defines no additional authorization rule and no cross-strand authority: being an administrator of one strand grants nothing in another.
 - A configuration update replaces the whole `CordnGroupMetadata` document as [`spec/01.md`](../01.md) §8 requires.
@@ -85,8 +86,8 @@ Decoding a braid configuration MUST NOT throw into message or group ingestion.
 
 - Unknown trailing bytes and unknown fields after version `1` are ignored.
 - A version this build does not read, including version `0`, or a configuration with no usable strand is ignored: the group is treated as a plain group.
-- A strand entry is dropped when its `gid` is empty, its coordinator is not 32 bytes, it repeats a `gid` already listed, or its `state` is reserved or unknown.
-- A relay URL that is not a valid URL is dropped; the strand entry remains.
+- A strand entry is dropped when its `gid` is empty, its coordinator is not 32 bytes on an `active` entry, it repeats a `gid` already listed, or its `state` is reserved or unknown.
+- A relay URL that is not a valid URL is dropped; the strand entry remains. For a `retired` entry, `coordinator` and `relay_urls` are ignored.
 
 ### 3. Identity and Discovery
 
@@ -94,6 +95,7 @@ Decoding a braid configuration MUST NOT throw into message or group ingestion.
 - A newcomer learns the braid from the group metadata document carried in the MLS GroupContext of the Welcome that admits them, before contacting any coordinator. No invitation, declaration message or coordinator query is needed.
 - Any member of a strand can read the configuration and thereby discover the other strands of the braid.
 - Two groups that carry the same `braid_id` are strands of the same braid even when their strand lists differ (§7).
+- The strand list grows with strand creation and retirement, which are administrator actions. Implementations MAY bound what they retain or display; entries are small, and retired entries carry no locator.
 
 ### 4. Joining a Strand
 
@@ -160,6 +162,7 @@ Everything else in this document is informative or descriptive.
 - **No shared MLS state.** Independent strands keep each coordinator's ordering local, require no leader or failover commit to keep messaging available, and preserve the single-writer discipline within each ordinary group. Coordinator handoff remains applicable to each strand independently.
 - **Soft consistency.** Any stronger guarantee across strands would need either a shared MLS group (defeating independence) or a client-side state-resolution protocol (seen elsewhere to produce timestamp races and repair churn). Leaving consistency to administrators and implementations keeps the wire contract small.
 - **Self-service membership.** Reusing KeyPackages and join requests means a member can always join every strand that names them without an administrator holding a key package on every coordinator, and without a new protocol for "joining a braid".
+- **Bounded retired footprint.** Retired strands need only a `gid` and a state, not a coordinator locator, so a long-lived braid that churns coordinators does not carry routing data for strands it has left behind.
 - **Opaque identifiers.** Deriving a strand `gid` from the braid id and coordinator makes strands predictable to third parties, and breaks when a coordinator changes. Opaque gids and a random braid id keep identifiers unguessable and independent of routing.
 
 ### 11. Worked Example
