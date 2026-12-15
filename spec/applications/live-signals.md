@@ -10,7 +10,7 @@ This document defines transient, non-persistent live signals within a `cordn` gr
 
 ### 1. Overview
 
-- Coordinators gain one transient write method and an opt-in live frame on existing group-message subscriptions (§2).
+- Coordinators gain one transient write method, a batched variant of it, and an opt-in live frame on existing group-message subscriptions (§2).
 - Live frames have no cursor and are never persisted. Existing durable message, fetch, and cursor semantics are unchanged.
 - A live payload is a sealed Nostr-shaped envelope with an `mls_sig` proof (§3). It is **not** an MLS application message and MUST NOT alter MLS group state or ratchet generations.
 - Clients derive typing, presence, and call state from signed signals plus heartbeat leases measured on local receipt time (§5). The coordinator stores no presence and enforces no TTL.
@@ -33,11 +33,33 @@ Output:
 ```
 
 - The coordinator treats `msg_64` as opaque bytes. It MUST NOT persist them, allocate or advance a cursor, update group routing, or expose them through `msg_fetch_many`.
-- The coordinator fans the record out to active subscriptions for `gid` that requested live frames (§2.2). With no such subscriber the signal is simply discarded; posting still succeeds.
+- The coordinator fans the record out to active subscriptions for `gid` that requested live frames (§2.3). With no such subscriber the signal is simply discarded; posting still succeeds.
 - The response carries no cursor. `at` is the coordinator receipt time in milliseconds.
 - The same inbound validation, byte accounting, and rate limits as `msg_post` apply.
 
-#### 2.2 Subscriptions and live frames
+#### 2.2 `msg_post_live_many`
+
+Clients that maintain state across many groups (for example presence heartbeats for every watched group) batch several live signals into one call.
+
+Input:
+
+```typescript
+{ signals: Array<{ gid: string, msg_64: string }> }
+```
+
+Output:
+
+```typescript
+{ signals: Array<{ gid: string, at: number }> }
+```
+
+- Each item is validated exactly as in `msg_post_live`; at most 500 items are accepted, and the combined decoded payload bytes across the batch MUST NOT exceed 1 MiB (the single-payload limit). A group MAY appear more than once in one batch (for example presence and call presence for the same group).
+- Validation is all-or-nothing: if any item is invalid the call fails and no item is fanned out.
+- A valid batch has exactly the semantics of posting each item individually with `msg_post_live`: opaque bytes, no persistence, cursor, or routing changes, best-effort fanout to `include_live` subscribers of each item's `gid`, and success when no subscriber is listening. Response entries mirror the input order and share one `at` receipt time for the batch.
+- Inbound byte accounting covers the entire batch. A batch call consumes a single request against per-caller call rate limits, the same way one `msg_post` counts as one request.
+- There is no durable batch write method. Durable posts carry per-group cursors and ordering; mixing them into a best-effort transient surface would force cursor and partial-failure semantics onto live signals. A future durable batch, if needed, is a separate core addition.
+
+#### 2.3 Subscriptions and live frames
 
 `msg_sub_many` accepts one additional optional input flag:
 
@@ -127,6 +149,7 @@ The coordinator holds no presence state and no TTL. Each client maintains in-mem
 - **Typing (`20001`)**: `start` renews a short lease while the session is typing (renew at least every ~10 seconds while active) or `stop` clears it. Receivers SHOULD use a ~30 second lease.
 - **Call presence (`20002`)**: a session in a call advertises `join` with the call id on join and renews on the presence heartbeat interval while in the call; `leave` clears it. The call lease matches the presence lease. A call's participant count is the number of distinct member identities with at least one live session advertising `join` for that call id.
 - **Late joins and loss**: there is no replay. A new subscriber sees current state after the next heartbeat round. Clients SHOULD emit their current state immediately on connect. On reconnect or resume from suspension, clients SHOULD discard expired leases (or clear live state and wait for fresh heartbeats).
+- **Coalescing**: clients SHOULD coalesce all due signals for a tick — across groups and across kinds for the same group — into one `msg_post_live_many` call rather than posting each signal separately.
 - Heartbeats continue indefinitely, so long-lived state such as a multi-hour call stays live solely through renewal; there is no coordinator-side maximum age.
 
 ### 6. Security Considerations
@@ -140,7 +163,7 @@ The coordinator holds no presence state and no TTL. Each client maintains in-mem
 
 Implementations MUST agree on:
 
-- `msg_post_live` input/output and the `include_live` subscription flag/frame shape (§2)
+- `msg_post_live` and `msg_post_live_many` input/output (including batch caps and single-request rate accounting) and the `include_live` subscription flag/frame shape (§2)
 - no storage, replay, or cursor for live frames (§2, §1)
 - sealed payload format and current-epoch key derivation (§3.1)
 - the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, and current-member leaf verification (§3)
@@ -157,3 +180,4 @@ An implementation MUST reject or ignore malformed, unopenable, unauthenticated, 
 - **MLS leaf signatures, not Nostr signatures.** The leaf key is already local (no user signer interaction per signal) and its public key is already known to all members; attribution is proved against current membership for free and rotates with the group. `sig` is avoided because its Nostr meaning (BIP-340 by `pubkey`) would be wrong.
 - **Heartbeats, not coordinator state.** Presence is necessarily lossy; receiver-side leases detect silence without storage or coordinator TTLs. Renewal has no duration cap, so calls and long sessions behave naturally, and explicit leave/stop only accelerates convergence.
 - **Reserved ephemeral kinds.** Reusing Nostr kind/tag conventions keeps envelopes flexible and forward-compatible while the reserved range prevents accidental mixing with durable chat content.
+- **A live-only batch method.** Presence beats for many groups otherwise require one request round trip per group; batching amortizes transport and keeps multi-group heartbeats within per-caller rate limits. Keeping the batch live-only avoids dragging cursor allocation and partial durable-write semantics into the transient surface, and leaves any future durable batch free to define its own guarantees.

@@ -20,6 +20,8 @@ export const COORDINATOR_METHODS = {
   storeJoinRequest: "join_request_store",
   fetchManyPendingJoinRequests: "join_request_take_many",
   postGroupMessage: "msg_post",
+  postLiveGroupMessage: "msg_post_live",
+  postLiveGroupMessages: "msg_post_live_many",
   fetchManyGroupMessages: "msg_fetch_many",
   subscribeManyGroupMessages: "msg_sub_many",
 } as const;
@@ -31,6 +33,9 @@ export const MAX_COORDINATOR_GROUPS_PER_REQUEST = 500;
 export const MAX_COORDINATOR_ACKS_PER_REQUEST = 500;
 export const MAX_COORDINATOR_REMOVAL_REFS_PER_REQUEST = 500;
 export const MAX_COORDINATOR_MLS_PAYLOAD_BYTES = 1024 * 1024;
+export const MAX_COORDINATOR_LIVE_BATCH_SIGNALS = 500;
+export const MAX_COORDINATOR_LIVE_BATCH_BYTES =
+  MAX_COORDINATOR_MLS_PAYLOAD_BYTES;
 export const MAX_COORDINATOR_KEY_PACKAGE_BYTES = 64 * 1024;
 export const MAX_COORDINATOR_IDENTIFIER_CHARS = 256;
 export const MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST = 500;
@@ -251,6 +256,44 @@ export const postGroupMessageOutputSchema = z.object({
   at: z.number(),
 });
 
+export const postLiveGroupMessageInputSchema = postGroupMessageInputSchema;
+
+export const postLiveGroupMessageOutputSchema = z.object({
+  gid: z.string(),
+  at: z.number(),
+});
+
+export const postLiveGroupMessagesInputSchema = z
+  .object({
+    signals: z
+      .array(postLiveGroupMessageInputSchema)
+      .min(1)
+      .max(MAX_COORDINATOR_LIVE_BATCH_SIGNALS),
+  })
+  // Coarse pre-decode bound. Per-item base64 padding adds up to 4 chars each
+  // over the single-payload bound; the adapter enforces the exact decoded cap.
+  .refine(
+    (input) =>
+      input.signals.reduce(
+        (total, signal) => total + signal.msg_64.length,
+        0,
+      ) <=
+      maxBase64Chars(MAX_COORDINATOR_LIVE_BATCH_BYTES) +
+        4 * MAX_COORDINATOR_LIVE_BATCH_SIGNALS,
+    { message: "Batch payload too large" },
+  );
+
+export const postLiveGroupMessagesOutputSchema = z.object({
+  signals: z.array(postLiveGroupMessageOutputSchema),
+});
+
+export const liveGroupMessageSchema = z.object({
+  live: z.literal(true),
+  gid: z.string(),
+  msg_64: z.string(),
+  at: z.number(),
+});
+
 export const fetchGroupMessagesInputSchema = z.object({
   gid: identifierSchema,
   after: z.number().int().positive().optional(),
@@ -299,6 +342,7 @@ export const subscribeManyGroupMessagesInputSchema = z.object({
     .min(1)
     .max(MAX_COORDINATOR_GROUPS_PER_REQUEST)
     .refine(hasUniqueGroups, { message: "Duplicate group id" }),
+  include_live: z.boolean().optional(),
 });
 
 export const subscribeManyGroupMessagesOutputSchema = z.object({
@@ -354,6 +398,19 @@ export type PostGroupMessageInput = z.infer<typeof postGroupMessageInputSchema>;
 export type PostGroupMessageOutput = z.infer<
   typeof postGroupMessageOutputSchema
 >;
+export type PostLiveGroupMessageInput = z.infer<
+  typeof postLiveGroupMessageInputSchema
+>;
+export type PostLiveGroupMessageOutput = z.infer<
+  typeof postLiveGroupMessageOutputSchema
+>;
+export type PostLiveGroupMessagesInput = z.infer<
+  typeof postLiveGroupMessagesInputSchema
+>;
+export type PostLiveGroupMessagesOutput = z.infer<
+  typeof postLiveGroupMessagesOutputSchema
+>;
+export type LiveGroupMessage = z.infer<typeof liveGroupMessageSchema>;
 export type FetchGroupMessagesInput = z.infer<
   typeof fetchGroupMessagesInputSchema
 >;

@@ -1,10 +1,11 @@
-import type { GroupMessage } from "@cordn/core";
+import type { GroupMessage, LiveGroupMessage } from "@cordn/core";
 import type { coordinatorClient } from "./coordinatorClient.ts";
 
 export interface GroupWatchCallbacks {
   onConnecting: () => void;
   onWatching: () => void;
   onMessages: (messages: GroupMessage[]) => Promise<void>;
+  onLive?: (frame: LiveGroupMessage) => Promise<void> | void;
 }
 
 export interface GroupWatchHandle {
@@ -37,6 +38,7 @@ export function runGroupWatch(params: {
           after: afterCursor > 0 ? afterCursor : undefined,
         },
       ],
+      ...(callbacks.onLive ? { include_live: true } : {}),
     });
     void subscription.result.catch(() => undefined);
 
@@ -49,6 +51,10 @@ export function runGroupWatch(params: {
 
     try {
       for await (const message of subscription.stream) {
+        if ("live" in message) {
+          await callbacks.onLive?.(message);
+          continue;
+        }
         await callbacks.onMessages([message]);
       }
     } catch (error) {
