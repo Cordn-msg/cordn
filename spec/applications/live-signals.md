@@ -4,7 +4,7 @@
 
 ## Abstract
 
-This document defines transient, non-persistent live signals within a `cordn` group — typing indicators, presence heartbeats, and call presence (e.g. who is in a call). Signals ride the coordinator's existing CEP-41 fanout as opt-in live frames: they are never stored, never replayed, and never consume or advance a per-group cursor. Payloads reuse Nostr-shaped JSON envelopes ([`spec/02.md`](../02.md)) sealed under the current MLS exporter key ([`spec/03.md`](../03.md)), with sender attribution added by an MLS leaf-key signature. All presence state lives on clients and is renewed by heartbeats; the coordinator remains stateless and content-opaque.
+This document defines the generic primitive for transient, non-persistent live signals within a `cordn` group. Signals ride the coordinator's existing CEP-41 fanout as opt-in live frames: they are never stored, never replayed, and never consume or advance a per-group cursor. Payloads reuse Nostr-shaped JSON envelopes ([`spec/02.md`](../02.md)) sealed under the current MLS exporter key ([`spec/03.md`](../03.md)), with sender attribution added by an MLS leaf-key signature. All live state lives on clients and is renewed by heartbeats; the coordinator remains stateless and content-opaque. Concrete use cases (such as typing indicators, presence, or call state) are defined by separate application specifications that build on this primitive.
 
 ## Specification
 
@@ -13,7 +13,8 @@ This document defines transient, non-persistent live signals within a `cordn` gr
 - Coordinators gain one transient write method, a batched variant of it, and an opt-in live frame on existing group-message subscriptions (§2).
 - Live frames have no cursor and are never persisted. Existing durable message, fetch, and cursor semantics are unchanged.
 - A live payload is a sealed Nostr-shaped envelope with an `mls_sig` proof (§3). It is **not** an MLS application message and MUST NOT alter MLS group state or ratchet generations.
-- Clients derive typing, presence, and call state from signed signals plus heartbeat leases measured on local receipt time (§5). The coordinator stores no presence and enforces no TTL.
+- Application specifications define what kinds, tags, states, and state transitions mean. This primitive assigns no use-case kinds or tags.
+- Clients derive application state from signed signals plus heartbeat leases measured on local receipt time (§5). The coordinator stores no live state and enforces no TTL.
 - Signals are advisory and lossy. They MUST NOT carry correctness-critical operations.
 
 ### 2. Coordinator Surface
@@ -39,7 +40,7 @@ Output:
 
 #### 2.2 `msg_post_live_many`
 
-Clients that maintain state across many groups (for example presence heartbeats for every watched group) batch several live signals into one call.
+Clients that maintain state across many groups (for example periodic heartbeats for every watched group) batch several live signals into one call.
 
 Input:
 
@@ -53,7 +54,7 @@ Output:
 { signals: Array<{ gid: string, at: number }> }
 ```
 
-- Each item is validated exactly as in `msg_post_live`; at most 500 items are accepted, and the combined decoded payload bytes across the batch MUST NOT exceed 1 MiB (the single-payload limit). A group MAY appear more than once in one batch (for example presence and call presence for the same group).
+- Each item is validated exactly as in `msg_post_live`; at most 500 items are accepted, and the combined decoded payload bytes across the batch MUST NOT exceed 1 MiB (the single-payload limit). A group MAY appear more than once in one batch (for example two different application signals for the same group).
 - Validation is all-or-nothing: if any item is invalid the call fails and no item is fanned out.
 - A valid batch has exactly the semantics of posting each item individually with `msg_post_live`: opaque bytes, no persistence, cursor, or routing changes, best-effort fanout to `include_live` subscribers of each item's `gid`, and success when no subscriber is listening. Response entries mirror the input order and share one `at` receipt time for the batch.
 - Inbound byte accounting covers the entire batch. A batch call consumes a single request against per-caller call rate limits, the same way one `msg_post` counts as one request.
@@ -91,15 +92,15 @@ Output:
 
 #### 3.2 Envelope
 
-A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and adds one authentication field:
+A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and adds one authentication field. `kind`, non-`g` tags, and `content` are defined by the application specification using the primitive; the example values below are placeholders:
 
 ```json
 {
   "id": "<NIP-01 event hash>",
   "pubkey": "<stable member pubkey>",
   "created_at": 1700000000,
-  "kind": 20001,
-  "tags": [["g", "<gid>"], ["session", "<session-id>"], ["state", "start"]],
+  "kind": "<application-defined integer>",
+  "tags": [["g", "<gid>"], ["<application-tag>", "<value>"]],
   "content": "",
   "mls_sig": "<base64 MLS leaf signature>"
 }
@@ -109,6 +110,7 @@ A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and ad
 - `pubkey` MUST equal the stable identity bound to the sender's MLS credential, as in [`spec/02.md`](../02.md).
 - `sig` MUST NOT be present. `mls_sig` MUST be present and is defined below — it is an MLS leaf signature, not a NIP-01 Schnorr signature.
 - `created_at` is sender wall-clock metadata. It MUST NOT be used for expiry, ordering, or authorization.
+- `kind` and application tags carry no meaning in this primitive; application specifications MUST define their required values and validation.
 - Unknown top-level fields MAY be ignored; unknown extension tags MAY be ignored.
 
 #### 3.3 Attribution
@@ -119,45 +121,42 @@ Receivers attribute a live envelope through the sender's MLS leaf signature key:
 2. Verify `mls_sig` with that leaf's signature key using the MLS labeled-signature operation with label `"cordn-live-signal-v1"` and content equal to the UTF-8 bytes of `JSON.stringify([gid, id])` (no whitespace).
 3. Reject the signal if verification fails.
 
-Senders sign with their own current leaf signature key (`getOwnSignatureKeyPair` in `ts-mls`). In multi-device groups the shared leaf key attributes the **member identity**, not the device; `session` distinguishes sessions. Current-membership lookup plus current-epoch sealing rejects removed members and stale-epoch frames.
+Senders sign with their own current leaf signature key (`getOwnSignatureKeyPair` in `ts-mls`). In multi-device groups the shared leaf key attributes the **member identity**, not the device; application specifications may define additional session-level distinctions. Current-membership lookup plus current-epoch sealing rejects removed members and stale-epoch frames.
 
-### 4. Kinds and Tags
+### 4. Envelope Binding and Application Definitions
 
-Live signals use reserved Nostr ephemeral kinds `20000–29999`. Durable kinds MUST NOT be used on the live path, and kinds in `20000–29999` MUST NOT be ingested as durable group messages.
+Live signals are a primitive. This specification assigns no kind numbers, required application tags, state values, or payload semantics. Each use case MUST be defined in its own application specification, which defines:
 
-| Kind    | Meaning        | Required tags (beyond `g`)                    | `state` values        |
-| ------- | -------------- | --------------------------------------------- | --------------------- |
-| `20000` | Presence       | `session`, `state`                            | `online`, `offline`   |
-| `20001` | Typing         | `session`, `state`                            | `start`, `stop`       |
-| `20002` | Call presence  | `session`, `call`, `state`                    | `join`, `leave`       |
+- the `kind` value(s) it uses,
+- required and optional tags and their allowed values,
+- how `content` is interpreted, if at all,
+- how signals establish, renew, clear, and aggregate client-side state.
 
-Validation:
+The generic envelope layer validates:
 
-- `g` MUST be present once and MUST equal the delivery frame's `gid`.
-- `session` MUST be present once, non-empty, at most 64 characters of `[A-Za-z0-9_-]`, generated fresh per client session/device.
-- `call` MUST be present once on kind `20002`, non-empty, at most 256 characters; its format is application-defined (e.g. a random id generated per call).
-- `state` MUST be present once and hold only the listed value for that kind.
-- Scalar tags MUST have exactly two elements and appear at most once. A missing, duplicated, or malformed required tag rejects the signal.
-- `content` MAY be empty and is ignored for the defined kinds. Unknown kinds in `20003–29999` MUST be ignored after envelope validation.
+- `g` MUST be present once with exactly two elements, and its value MUST equal the delivery frame's `gid`.
+- `id` MUST match the NIP-01 hash of the six standard fields.
+- `sig` MUST NOT be present; `mls_sig` MUST verify against the current group member leaf matching `pubkey` (§3.3).
+- Application-specific tag and state validation happens after envelope validation and belongs to the application specification.
+
+Malformed, unopenable, unauthenticated, or misplaced live signals MUST be rejected or ignored. An application specification MAY ignore unknown kinds or tags it does not recognize.
 
 ### 5. Heartbeats and State
 
-The coordinator holds no presence state and no TTL. Each client maintains in-memory state from received signed signals, keyed by member identity and `session`, and expires sessions locally.
+The coordinator holds no live state and no TTL. Each client maintains in-memory state derived from received signed signals according to the owning application specification, keyed by the identities and sessions that specification defines, and expires it locally.
 
-- **Leases**: expiry deadlines are measured from local receipt time of each renewing heartbeat, not `created_at`. Each renewing signal resets its lease; an explicit `offline`/`stop`/`leave` clears it immediately. Signals dedupe by envelope `id`; own envelopes are ignored.
-- **Presence (`20000`)**: a session SHOULD emit `online` immediately on subscribing and renew every ~30 seconds while subscribed, with `offline` sent best-effort on clean teardown. Receivers SHOULD use a lease of ~90 seconds (three missed heartbeats). A member is online while any of its sessions holds a live lease.
-- **Typing (`20001`)**: `start` renews a short lease while the session is typing (renew at least every ~10 seconds while active) or `stop` clears it. Receivers SHOULD use a ~30 second lease.
-- **Call presence (`20002`)**: a session in a call advertises `join` with the call id on join and renews on the presence heartbeat interval while in the call; `leave` clears it. The call lease matches the presence lease. A call's participant count is the number of distinct member identities with at least one live session advertising `join` for that call id.
-- **Late joins and loss**: there is no replay. A new subscriber sees current state after the next heartbeat round. Clients SHOULD emit their current state immediately on connect. On reconnect or resume from suspension, clients SHOULD discard expired leases (or clear live state and wait for fresh heartbeats).
+- **Leases**: expiry deadlines are measured from local receipt time of each renewing signal, not `created_at`. Each renewing signal resets its lease; an explicit clear signal defined by the application specification clears it immediately. Signals dedupe by envelope `id`; own envelopes are ignored.
+- **Application-defined lifecycle**: each application specification defines which signals renew or clear state, heartbeat cadence, lease duration, and how multiple sessions of one member aggregate.
+- **Late joins and loss**: there is no replay. A new subscriber sees current state after the next heartbeat round. Clients SHOULD emit their current state immediately on connect when the application has current state to advertise. On reconnect or resume from suspension, clients SHOULD discard expired leases (or clear live state and wait for fresh heartbeats).
 - **Coalescing**: clients SHOULD coalesce all due signals for a tick — across groups and across kinds for the same group — into one `msg_post_live_many` call rather than posting each signal separately.
-- Heartbeats continue indefinitely, so long-lived state such as a multi-hour call stays live solely through renewal; there is no coordinator-side maximum age.
+- Heartbeats continue indefinitely, so long-lived application state stays live solely through renewal; there is no coordinator-side maximum age.
 
 ### 6. Security Considerations
 
 - **Confidentiality and authorship**: only current epoch members can open a live payload; `mls_sig` verified against a current member leaf binds the declared `pubkey` to that member. `gid` is bound into both the `g` tag/id and the signed content, preventing cross-group replay.
 - **No MLS side effects**: dropping, replaying, or forging live traffic cannot corrupt MLS state or durable history; malformed or unopenable live frames are ignored.
-- **Metadata**: the coordinator sees `gid`, size, timing, and caller transport identity, but no content, kinds, or group identities. Relays see coordinator-addressed request traffic. Heartbeats add regular activity metadata; clients SHOULD jitter intervals and MAY omit presence for groups not being watched.
-- **Abuse**: live fanout amplifies sender traffic by subscriber count. Coordinators SHOULD apply tighter live rate limits where policy allows; clients SHOULD bound per-member session state.
+- **Metadata**: the coordinator sees `gid`, size, timing, and caller transport identity, but no content, kinds, or group identities. Relays see coordinator-addressed request traffic. Heartbeats add regular activity metadata; clients SHOULD jitter intervals and MAY omit heartbeats for groups not being watched.
+- **Abuse**: live fanout amplifies sender traffic by subscriber count. Coordinators SHOULD apply tighter live rate limits where policy allows; clients SHOULD bound application-defined per-member state as described by the owning application specification.
 
 ### 7. Interoperability Requirements
 
@@ -166,9 +165,9 @@ Implementations MUST agree on:
 - `msg_post_live` and `msg_post_live_many` input/output (including batch caps and single-request rate accounting) and the `include_live` subscription flag/frame shape (§2)
 - no storage, replay, or cursor for live frames (§2, §1)
 - sealed payload format and current-epoch key derivation (§3.1)
-- the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, and current-member leaf verification (§3)
-- the live kind range and defined kinds/tags (§4)
-- heartbeat/lease client semantics and the distinction that live signals are advisory and lossy (§5)
+- the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, the required `g` binding, and current-member leaf verification (§3, §4)
+- that kinds, tags, state values, and payload semantics are defined by application specifications rather than this primitive (§4)
+- heartbeat/lease semantics and the distinction that live signals are advisory and lossy (§5)
 
 An implementation MUST reject or ignore malformed, unopenable, unauthenticated, or misplaced live signals.
 
@@ -178,6 +177,6 @@ An implementation MUST reject or ignore malformed, unopenable, unauthenticated, 
 - **No cursor for live frames.** Cursors define fetch progression over the persistent stream. Advancing them for unpersisted records creates unfetchable holes, requires persisting the counter anyway, and breaks client assumptions that a cursor jump means missed durable traffic.
 - **No MLS application messages.** MLS app messages consume ratchet generations and assume ordered delivery; offline members missing them can corrupt group state or future sends. Sealing with the epoch exporter key keeps confidentiality and epoch rotation without touching MLS state.
 - **MLS leaf signatures, not Nostr signatures.** The leaf key is already local (no user signer interaction per signal) and its public key is already known to all members; attribution is proved against current membership for free and rotates with the group. `sig` is avoided because its Nostr meaning (BIP-340 by `pubkey`) would be wrong.
-- **Heartbeats, not coordinator state.** Presence is necessarily lossy; receiver-side leases detect silence without storage or coordinator TTLs. Renewal has no duration cap, so calls and long sessions behave naturally, and explicit leave/stop only accelerates convergence.
-- **Reserved ephemeral kinds.** Reusing Nostr kind/tag conventions keeps envelopes flexible and forward-compatible while the reserved range prevents accidental mixing with durable chat content.
-- **A live-only batch method.** Presence beats for many groups otherwise require one request round trip per group; batching amortizes transport and keeps multi-group heartbeats within per-caller rate limits. Keeping the batch live-only avoids dragging cursor allocation and partial durable-write semantics into the transient surface, and leaves any future durable batch free to define its own guarantees.
+- **Heartbeats, not coordinator state.** Live state is necessarily lossy; receiver-side leases detect silence without storage or coordinator TTLs. Renewal has no duration cap, so long-lived state behaves naturally, and explicit clear signals only accelerate convergence.
+- **Application-defined kinds and tags.** Reusing Nostr's kind/tag model keeps the primitive feature-neutral; each use case owns its kind numbers, tags, validation, and semantics in its own application specification, preventing accidental mixing with durable chat content.
+- **A live-only batch method.** Heartbeats for many groups otherwise require one request round trip per group; batching amortizes transport and keeps multi-group heartbeats within per-caller rate limits. Keeping the batch live-only avoids dragging cursor allocation and partial durable-write semantics into the transient surface, and leaves any future durable batch free to define its own guarantees.
