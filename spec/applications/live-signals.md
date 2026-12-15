@@ -92,7 +92,7 @@ Output:
 
 #### 3.2 Envelope
 
-A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and adds one authentication field. `kind`, non-`g` tags, and `content` are defined by the application specification using the primitive; the example values below are placeholders:
+A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and adds one authentication field. `kind`, `tags`, and `content` are defined by the application specification using the primitive; the example values below are placeholders:
 
 ```json
 {
@@ -100,7 +100,7 @@ A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and ad
   "pubkey": "<stable member pubkey>",
   "created_at": 1700000000,
   "kind": "<application-defined integer>",
-  "tags": [["g", "<gid>"], ["<application-tag>", "<value>"]],
+  "tags": [["<application-tag>", "<value>"]],
   "content": "",
   "mls_sig": "<base64 MLS leaf signature>"
 }
@@ -134,9 +134,9 @@ Live signals are a primitive. This specification assigns no kind numbers, requir
 
 The generic envelope layer validates:
 
-- `g` MUST be present once with exactly two elements, and its value MUST equal the delivery frame's `gid`.
 - `id` MUST match the NIP-01 hash of the six standard fields.
-- `sig` MUST NOT be present; `mls_sig` MUST verify against the current group member leaf matching `pubkey` (§3.3).
+- `sig` MUST NOT be present; `mls_sig` MUST verify against the current group member leaf matching `pubkey` (§3.3), using the delivery frame's `gid` in the signed content.
+- Group association comes from the delivery frame's `gid`, the current-epoch sealing key, and the signed content; no envelope tag is required by this primitive.
 - Application-specific tag and state validation happens after envelope validation and belongs to the application specification.
 
 Malformed, unopenable, unauthenticated, or misplaced live signals MUST be rejected or ignored. An application specification MAY ignore unknown kinds or tags it does not recognize.
@@ -153,7 +153,7 @@ The coordinator holds no live state and no TTL. Each client maintains in-memory 
 
 ### 6. Security Considerations
 
-- **Confidentiality and authorship**: only current epoch members can open a live payload; `mls_sig` verified against a current member leaf binds the declared `pubkey` to that member. `gid` is bound into both the `g` tag/id and the signed content, preventing cross-group replay.
+- **Confidentiality and authorship**: only current epoch members can open a live payload; `mls_sig` verified against a current member leaf binds the declared `pubkey` to that member. `gid` is bound into the current-epoch sealing key and the signed content, preventing cross-group replay.
 - **No MLS side effects**: dropping, replaying, or forging live traffic cannot corrupt MLS state or durable history; malformed or unopenable live frames are ignored.
 - **Metadata**: the coordinator sees `gid`, size, timing, and caller transport identity, but no content, kinds, or group identities. Relays see coordinator-addressed request traffic. Heartbeats add regular activity metadata; clients SHOULD jitter intervals and MAY omit heartbeats for groups not being watched.
 - **Abuse**: live fanout amplifies sender traffic by subscriber count. Coordinators SHOULD apply tighter live rate limits where policy allows; clients SHOULD bound application-defined per-member state as described by the owning application specification.
@@ -165,7 +165,7 @@ Implementations MUST agree on:
 - `msg_post_live` and `msg_post_live_many` input/output (including batch caps and single-request rate accounting) and the `include_live` subscription flag/frame shape (§2)
 - no storage, replay, or cursor for live frames (§2, §1)
 - sealed payload format and current-epoch key derivation (§3.1)
-- the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, the required `g` binding, and current-member leaf verification (§3, §4)
+- the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, and current-member leaf verification (§3, §4)
 - that kinds, tags, state values, and payload semantics are defined by application specifications rather than this primitive (§4)
 - heartbeat/lease semantics and the distinction that live signals are advisory and lossy (§5)
 
