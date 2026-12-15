@@ -25,6 +25,7 @@ import { encodeBase64 } from "@cordn/core";
 import type { ServerLogger } from "./logger.ts";
 import {
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+  postLiveGroupMessagesInputSchema,
   subscribeManyGroupMessagesInputSchema,
 } from "@cordn/core";
 
@@ -2044,5 +2045,187 @@ describe("CoordinatorAdapter", () => {
         createExtra(bob.actor.stablePubkey, secondEvent.id),
       ),
     ).rejects.toThrow("Key package quota exceeded");
+  });
+});
+
+describe("CoordinatorAdapter live signals", () => {
+  function createCaptureStream() {
+    const writes: string[] = [];
+    const stream = {
+      writes,
+      isActive: true,
+      signal: new AbortController().signal,
+      async start() {},
+      async write(data: string) {
+        writes.push(data);
+      },
+      async close() {
+        this.isActive = false;
+      },
+      async abort(_reason?: string) {
+        this.isActive = false;
+      },
+    };
+    return stream;
+  }
+
+  test("validates batches atomically and enforces the decoded byte cap", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const adapter = new CoordinatorAdapter(coordinator);
+    const stream = createCaptureStream();
+    const subscribePromise = adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "live-batch" }], include_live: true },
+      { _meta: { stream } } as never,
+    );
+    await Promise.resolve();
+
+    expect(() =>
+      adapter.postLiveGroupMessages({
+        signals: [
+          { gid: "live-batch", msg_64: encodeBase64(Uint8Array.of(1)) },
+          { gid: "live-batch", msg_64: "!!!" },
+        ],
+      }),
+    ).toThrow("Invalid msg_64");
+
+    // Schema-valid by base64 length, but decodes to 1 MiB + 2 bytes.
+    const signals = [
+      ...Array.from({ length: 399 }, () => ({
+        gid: "live-batch",
+        msg_64: encodeBase64(new Uint8Array(2622)),
+      })),
+      { gid: "live-batch", msg_64: encodeBase64(new Uint8Array(2400)) },
+    ];
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({ signals }).success,
+    ).toBe(true);
+    expect(() => adapter.postLiveGroupMessages({ signals })).toThrow(
+      "batch payload exceeds",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stream.writes).toHaveLength(0);
+
+    const batch = adapter.postLiveGroupMessages({
+      signals: [
+        { gid: "live-batch", msg_64: encodeBase64(Uint8Array.of(7)) },
+        { gid: "live-batch", msg_64: encodeBase64(Uint8Array.of(8)) },
+      ],
+    });
+    expect(batch.structuredContent.signals).toHaveLength(2);
+    expect(
+      batch.structuredContent.signals.every(
+        (signal) => signal.at === batch.structuredContent.signals[0]!.at,
+      ),
+    ).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await stream.abort("done");
+    await expect(subscribePromise).resolves.toMatchObject({
+      structuredContent: { subscribed: true },
+    });
+    expect(stream.writes.map((line) => JSON.parse(line))).toEqual([
+      {
+        live: true,
+        gid: "live-batch",
+        msg_64: "Bw==",
+        at: batch.structuredContent.signals[0]!.at,
+      },
+      {
+        live: true,
+        gid: "live-batch",
+        msg_64: "CA==",
+        at: batch.structuredContent.signals[0]!.at,
+      },
+    ]);
+  });
+
+  test("charges the batch inbound byte budget before decoding", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const adapter = new CoordinatorAdapter(coordinator, undefined, {
+      ...TEST_ABUSE_PROTECTION,
+      inboundByteRate: {
+        enabled: true,
+        refillPerMinute: 0,
+        burst: 7,
+        idleTtlMs: 0,
+      },
+    });
+
+    expect(() =>
+      adapter.postLiveGroupMessages({
+        signals: [
+          { gid: "live-bytes", msg_64: "AQ==" },
+          { gid: "live-bytes", msg_64: "Ag==" },
+        ],
+      }),
+    ).toThrow("Inbound byte budget exceeded");
+  });
+
+  test("streams live frames only to include_live subscribers as cursorless JSON lines", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const adapter = new CoordinatorAdapter(coordinator);
+    const liveStream = createCaptureStream();
+    const durableStream = createCaptureStream();
+    const explicitFalseStream = createCaptureStream();
+    const liveSubscribe = adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "live-wire" }], include_live: true },
+      { _meta: { stream: liveStream } } as never,
+    );
+    const durableSubscribe = adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "live-wire" }] },
+      { _meta: { stream: durableStream } } as never,
+    );
+    const explicitFalseSubscribe = adapter.subscribeManyGroupMessages(
+      { groups: [{ gid: "live-wire" }], include_live: false },
+      { _meta: { stream: explicitFalseStream } } as never,
+    );
+    await Promise.resolve();
+
+    const durable = adapter.postGroupMessage({
+      gid: "live-wire",
+      msg_64: encodeBase64(Uint8Array.of(1)),
+    });
+    const live = adapter.postLiveGroupMessage({
+      gid: "live-wire",
+      msg_64: " K g = = ",
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await liveStream.abort("done");
+    await durableStream.abort("done");
+    await explicitFalseStream.abort("done");
+    await Promise.all([
+      liveSubscribe,
+      durableSubscribe,
+      explicitFalseSubscribe,
+    ]);
+
+    expect(durable.structuredContent.cursor).toBe(1);
+    expect(live.structuredContent).toMatchObject({ gid: "live-wire" });
+    expect(liveStream.writes.every((line) => line.endsWith("\n"))).toBe(true);
+    expect(liveStream.writes.map((line) => JSON.parse(line))).toEqual([
+      {
+        cursor: durable.structuredContent.cursor,
+        gid: "live-wire",
+        msg_64: encodeBase64(Uint8Array.of(1)),
+        at: durable.structuredContent.at,
+      },
+      {
+        live: true,
+        gid: "live-wire",
+        msg_64: encodeBase64(Uint8Array.of(42)),
+        at: live.structuredContent.at,
+      },
+    ]);
+    expect(durableStream.writes.map((line) => JSON.parse(line))).toEqual([
+      {
+        cursor: durable.structuredContent.cursor,
+        gid: "live-wire",
+        msg_64: encodeBase64(Uint8Array.of(1)),
+        at: durable.structuredContent.at,
+      },
+    ]);
+    expect(explicitFalseStream.writes).toEqual(durableStream.writes);
+    expect(coordinator.getActiveSubscriptionCount()).toBe(0);
   });
 });

@@ -5,9 +5,11 @@ import type {
   FetchManyPendingJoinRequestsInput,
   FetchGroupMessagesInput,
   GroupMessageRecord,
+  LiveGroupMessageRecord,
   GroupRoutingRecord,
   JoinRequestRecord,
   PostGroupMessageInput,
+  PostLiveGroupMessageInput,
   PublishedKeyPackageMetadata,
   PublishedKeyPackageRecord,
   PublishKeyPackageInput,
@@ -20,7 +22,11 @@ import type {
 } from "./types.ts";
 import type { CoordinatorStorage } from "./storage/storage.ts";
 import { InMemoryCoordinatorStorage } from "./storage/inMemoryStorage.ts";
-import { encodeWelcome, isLastResortKeyPackage } from "@cordn/core";
+import {
+  encodeWelcome,
+  isLastResortKeyPackage,
+  MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
+} from "@cordn/core";
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return (
@@ -60,12 +66,22 @@ const TOO_FAR_BEHIND = () =>
     "Subscription fell too far behind; reconnect from your last cursor",
   );
 
-class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
+/** Per-subscription live-signal ring bounds. Signals are best-effort: overflow
+ *  drops the oldest, never aborts the stream. The byte cap lets any single
+ *  valid payload (<= 1 MiB) fit while bounding memory across slow subscribers. */
+const MAX_LIVE_SIGNAL_COUNT = 64;
+const MAX_LIVE_SIGNAL_BYTES = MAX_COORDINATOR_MLS_PAYLOAD_BYTES;
+
+type StreamRecord = GroupMessageRecord | LiveGroupMessageRecord;
+
+class AsyncMessageQueue implements AsyncIterable<StreamRecord> {
   private readonly values: GroupMessageRecord[] = [];
   private nextValueIndex = 0;
   private unreadBytes = 0;
+  private readonly signals: LiveGroupMessageRecord[] = [];
+  private signalBytes = 0;
   private readonly waiters: Array<{
-    resolve: (result: IteratorResult<GroupMessageRecord>) => void;
+    resolve: (result: IteratorResult<StreamRecord>) => void;
     reject: (error: unknown) => void;
   }> = [];
   private readonly spaceWaiters: Array<() => void> = [];
@@ -101,12 +117,45 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     }
   }
 
+  pushSignal(signal: LiveGroupMessageRecord): void {
+    if (this.closed || this.aborted) {
+      return;
+    }
+
+    const size = signal.opaqueMessage.byteLength;
+    if (size > MAX_LIVE_SIGNAL_BYTES) {
+      return;
+    }
+
+    const waiter =
+      this.nextValueIndex >= this.values.length
+        ? this.waiters.shift()
+        : undefined;
+    if (waiter) {
+      waiter.resolve({ value: signal, done: false });
+      return;
+    }
+
+    while (
+      this.signals.length > 0 &&
+      (this.signals.length >= MAX_LIVE_SIGNAL_COUNT ||
+        this.signalBytes + size > MAX_LIVE_SIGNAL_BYTES)
+    ) {
+      const dropped = this.signals.shift()!;
+      this.signalBytes -= dropped.opaqueMessage.byteLength;
+    }
+    this.signals.push(signal);
+    this.signalBytes += size;
+  }
+
   close(): void {
     if (this.closed || this.aborted) {
       return;
     }
 
     this.closed = true;
+    this.signals.length = 0;
+    this.signalBytes = 0;
     for (const waiter of this.waiters.splice(0)) {
       waiter.resolve({ value: undefined, done: true });
     }
@@ -121,6 +170,8 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     }
 
     this.aborted = error;
+    this.signals.length = 0;
+    this.signalBytes = 0;
     this.onAbort();
     for (const waiter of this.waiters.splice(0)) {
       waiter.reject(error);
@@ -143,9 +194,9 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
     }
   }
 
-  [Symbol.asyncIterator](): AsyncIterator<GroupMessageRecord> {
+  [Symbol.asyncIterator](): AsyncIterator<StreamRecord> {
     return {
-      next: async (): Promise<IteratorResult<GroupMessageRecord>> => {
+      next: async (): Promise<IteratorResult<StreamRecord>> => {
         if (this.nextValueIndex < this.values.length) {
           const value = this.values[this.nextValueIndex]!;
           this.nextValueIndex += 1;
@@ -165,6 +216,14 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
           return { value, done: false };
         }
 
+        // shortcut: strict durable priority can starve signals while durable
+        // traffic outpaces the writer; add round-robin only if that shows up.
+        if (this.signals.length > 0) {
+          const signal = this.signals.shift()!;
+          this.signalBytes -= signal.opaqueMessage.byteLength;
+          return { value: signal, done: false };
+        }
+
         if (this.aborted) {
           throw this.aborted;
         }
@@ -173,13 +232,11 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
           return { value: undefined, done: true };
         }
 
-        return new Promise<IteratorResult<GroupMessageRecord>>(
-          (resolve, reject) => {
-            this.waiters.push({ resolve, reject });
-          },
-        );
+        return new Promise<IteratorResult<StreamRecord>>((resolve, reject) => {
+          this.waiters.push({ resolve, reject });
+        });
       },
-      return: async (): Promise<IteratorResult<GroupMessageRecord>> => {
+      return: async (): Promise<IteratorResult<StreamRecord>> => {
         this.close();
         return { value: undefined, done: true };
       },
@@ -188,12 +245,13 @@ class AsyncMessageQueue implements AsyncIterable<GroupMessageRecord> {
 }
 
 interface GroupMessageSubscription {
-  messages: AsyncIterable<GroupMessageRecord>;
+  messages: AsyncIterable<StreamRecord>;
   unsubscribe: () => void;
 }
 
 interface GroupMessageSubscriber {
   push(record: GroupMessageRecord): void;
+  pushSignal(signal: LiveGroupMessageRecord): void;
   close(): void;
 }
 
@@ -446,6 +504,28 @@ export class Coordinator {
     return record;
   }
 
+  postLiveGroupMessage(
+    input: PostLiveGroupMessageInput,
+  ): LiveGroupMessageRecord {
+    return this.postLiveGroupMessages([input])[0]!;
+  }
+
+  postLiveGroupMessages(
+    inputs: readonly PostLiveGroupMessageInput[],
+  ): LiveGroupMessageRecord[] {
+    const at = this.now();
+    const records: LiveGroupMessageRecord[] = inputs.map((input) => ({
+      live: true,
+      groupId: input.groupId,
+      opaqueMessage: input.opaqueMessage,
+      at,
+    }));
+    for (const record of records) {
+      this.publishLiveSignal(record);
+    }
+    return records;
+  }
+
   fetchGroupMessages(input: FetchGroupMessagesInput): GroupMessageRecord[] {
     return this.storage.fetchGroupMessages(input);
   }
@@ -504,6 +584,7 @@ export class Coordinator {
       queue.push(record);
     };
 
+    const includeLive = input.includeLive === true;
     const subscriber: GroupMessageSubscriber = {
       close: () => {
         stopped = true;
@@ -520,6 +601,13 @@ export class Coordinator {
         if (liveBytes > this.maxBufferedLiveBytes) {
           queue.abort(TOO_FAR_BEHIND());
         }
+      },
+      pushSignal: (signal) => {
+        // Mid-replay signals are dropped, never buffered (spec 2.3).
+        if (!includeLive || stopped || replayingBacklog) {
+          return;
+        }
+        queue.pushSignal(signal);
       },
     };
 
@@ -619,6 +707,17 @@ export class Coordinator {
 
     for (const subscriber of subscribers) {
       subscriber.push(record);
+    }
+  }
+
+  private publishLiveSignal(record: LiveGroupMessageRecord): void {
+    const subscribers = this.groupSubscribers.get(record.groupId);
+    if (!subscribers) {
+      return;
+    }
+
+    for (const subscriber of subscribers) {
+      subscriber.pushSignal(record);
     }
   }
 
