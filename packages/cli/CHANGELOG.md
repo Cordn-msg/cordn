@@ -1,5 +1,30 @@
 # @cordn/cli
 
+## 0.13.0
+
+### Minor Changes
+
+- 4699416: Remove the accidentally merged `coordinator_routing` trailing group-metadata field from `@cordn/core` (it belongs to the unmerged coordinator-handoff work). Group metadata is encoded in the legacy five-field v1 layout again, so older CLI and web decoders can read new groups; decoding still ignores unknown trailing fields, including groups written while the empty field was emitted.
+- 4632656: feat(cli): let sendMessage shape the inner event's kind and tags
+
+  `CliSession.sendMessage` always built its envelope with the defaults of
+  `createUnsignedCordnMessageEvent` (kind 9, no tags), so a library consumer that
+  wanted to carry another kind in the group — a NIP-25 reaction, a pin, a `p`-tag
+  mention — had no way to say so: only `sendMedia` set tags, and only its own
+  `imeta` tag.
+  - `sendMessage(groupAlias, content, options?)` takes the new OPTIONAL
+    `SendMessageOptions` (`kind`, `tags`), forwarded to
+    `createUnsignedCordnMessageEvent`. Omitted, the envelope is unchanged, so
+    every existing caller behaves exactly as before.
+  - `SendMessageOptions` is exported from the `@cordn/cli` barrel.
+  - The parameter is optional _without_ a default, which keeps
+    `sendMessage.length === 3` so a caller can feature-detect it by arity.
+
+### Patch Changes
+
+- Updated dependencies [4699416]
+  - @cordn/core@0.9.0
+
 ## 0.12.0
 
 ### Minor Changes
