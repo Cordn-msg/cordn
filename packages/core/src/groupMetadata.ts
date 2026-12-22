@@ -1,6 +1,5 @@
 /**
- * The cordn group metadata extension (spec/01.md §4) and its first trailing
- * field, coordinator_routing (coordinator-handoff.md §4), plus the pure
+ * The cordn group metadata extension (spec/01.md §3), plus the pure
  * normalization and admin-policy helpers every client shares.
  *
  * This is the single definition of these wire forms: the CLI and the web
@@ -21,27 +20,12 @@ const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export const CORDN_GROUP_METADATA_EXTENSION_TYPE = 0xc04d;
 
-export interface CoordinatorLocator {
-  pubkey: string;
-  relayUrls: string[];
-}
-
-export interface CordnCoordinatorRouting {
-  active: CoordinatorLocator;
-  fallbacks: CoordinatorLocator[];
-  /** Envelope `id` values the group has confirmed — the accumulated cut
-   *  (coordinator-handoff.md §7.1): one handoff committer's tip set at a time. */
-  boundaryTips: string[];
-}
-
 export interface CordnGroupMetadata {
   name: string;
   description?: string;
   adminPubkeys?: string[];
   icon?: string;
   imageUrl?: string;
-  /** Trailing field: coordinator routing state (coordinator-handoff.md §4). */
-  coordinatorRouting?: CordnCoordinatorRouting;
 }
 
 interface NormalizedCordnGroupMetadata {
@@ -51,10 +35,8 @@ interface NormalizedCordnGroupMetadata {
   adminPubkeys: string[];
   icon: string;
   imageUrl: string;
-  coordinatorRouting?: CordnCoordinatorRouting;
 }
 
-const ENVELOPE_ID = /^[0-9a-f]{64}$/;
 const PUBKEY = /^[0-9a-f]{64}$/;
 
 function hexToBytes(hex: string): Uint8Array {
@@ -133,14 +115,6 @@ export function safeNormalizePubkey(pubkey: string): string {
   return PUBKEY.test(normalized) ? normalized : "";
 }
 
-function normalizeEnvelopeId(id: string): string {
-  const normalized = id.trim().toLowerCase();
-  if (!ENVELOPE_ID.test(normalized)) {
-    throw new Error(`Invalid envelope id: ${id}`);
-  }
-  return normalized;
-}
-
 function normalizeAdminPubkeys(adminPubkeys?: string[]): string[] {
   if (!adminPubkeys || adminPubkeys.length === 0) {
     return [];
@@ -156,19 +130,6 @@ function normalizeAdminPubkeys(adminPubkeys?: string[]): string[] {
     throw new Error("Group metadata admin pubkeys must not contain duplicates");
   }
   return normalized;
-}
-
-function normalizeLocator(locator: CoordinatorLocator): CoordinatorLocator {
-  return {
-    pubkey: normalizePubkey(locator.pubkey),
-    relayUrls: locator.relayUrls.map((url) => {
-      const trimmed = url.trim();
-      if (!trimmed) {
-        throw new Error("Relay URLs must be non-empty");
-      }
-      return trimmed;
-    }),
-  };
 }
 
 function normalizeCordnGroupMetadata(
@@ -187,11 +148,10 @@ function normalizeCordnGroupMetadata(
     adminPubkeys: normalizeAdminPubkeys(metadata.adminPubkeys),
     icon: (metadata.icon ?? "").trim(),
     imageUrl: (metadata.imageUrl ?? "").trim(),
-    coordinatorRouting: metadata.coordinatorRouting,
   };
 }
 
-// --- admin policy (spec/01.md §4: an empty admin set is egalitarian) -------
+// --- admin policy (spec/01.md §5.3: an empty admin set is egalitarian) ----
 
 /** Reads the admin set from (possibly peer-supplied) metadata; invalid
  *  entries are dropped rather than thrown on. */
@@ -214,8 +174,6 @@ export function isGroupAdmin(params: {
 
   return admins.length === 0 || admins.includes(stablePubkey);
 }
-
-// --- coordinator routing (coordinator-handoff.md §4.1) ---------------------
 
 function encodeAdminPubkeys(adminPubkeys: string[]): Uint8Array {
   return concat(...adminPubkeys.map((value) => hexToBytes(value)));
@@ -241,100 +199,7 @@ function decodeAdminPubkeys(bytes: Uint8Array): string[] {
   return [...new Set(values.map((value) => normalizePubkey(value)))];
 }
 
-function encodeLocator(locator: CoordinatorLocator): Uint8Array {
-  const relays = concat(
-    ...locator.relayUrls.map((url) => encodeField(encoder.encode(url))),
-  );
-  return concat(hexToBytes(locator.pubkey), encodeField(relays));
-}
-
-function decodeStrings(bytes: Uint8Array): string[] {
-  const values: string[] = [];
-  let offset = 0;
-  while (offset < bytes.length) {
-    const [value, next] = decodeField(bytes, offset);
-    values.push(decoder.decode(value));
-    offset = next;
-  }
-  return values;
-}
-
-function decodeLocator(
-  bytes: Uint8Array,
-  offset: number,
-): [CoordinatorLocator, number] {
-  const end = offset + 32;
-  if (end > bytes.length) {
-    throw new Error(
-      "Unexpected end of cordn coordinator routing while reading locator",
-    );
-  }
-  const pubkey = bytesToHex(bytes.slice(offset, end));
-  const [relays, next] = decodeField(bytes, end);
-  return [normalizeLocator({ pubkey, relayUrls: decodeStrings(relays) }), next];
-}
-
-function decodeLocators(bytes: Uint8Array): CoordinatorLocator[] {
-  const locators: CoordinatorLocator[] = [];
-  let offset = 0;
-  while (offset < bytes.length) {
-    const [locator, next] = decodeLocator(bytes, offset);
-    locators.push(locator);
-    offset = next;
-  }
-  return locators;
-}
-
-export function encodeCordnCoordinatorRouting(
-  routing: CordnCoordinatorRouting,
-): Uint8Array {
-  const fallbacks = routing.fallbacks.map(normalizeLocator);
-  const tips = concat(
-    ...routing.boundaryTips.map((id) =>
-      encodeField(encoder.encode(normalizeEnvelopeId(id))),
-    ),
-  );
-
-  return concat(
-    encodeUint16(1),
-    encodeLocator(normalizeLocator(routing.active)),
-    encodeField(concat(...fallbacks.map(encodeLocator))),
-    encodeField(tips),
-  );
-}
-
-export function decodeCordnCoordinatorRouting(
-  bytes: Uint8Array,
-): CordnCoordinatorRouting {
-  let offset = 0;
-  const version = decodeUint16(bytes, offset);
-  offset += 2;
-
-  if (version === 0) {
-    throw new Error("Reserved cordn coordinator routing version: 0");
-  }
-
-  const [active, afterActive] = decodeLocator(bytes, offset);
-  offset = afterActive;
-  const [fallbacksBlob, afterFallbacks] = decodeField(bytes, offset);
-  offset = afterFallbacks;
-  const [tipsBlob, afterTips] = decodeField(bytes, offset);
-  offset = afterTips;
-
-  const fallbacks = decodeLocators(fallbacksBlob);
-
-  if (version === 1 && offset !== bytes.length) {
-    throw new Error("Unexpected trailing bytes in cordn coordinator routing");
-  }
-
-  return {
-    active,
-    fallbacks,
-    boundaryTips: decodeStrings(tipsBlob).map(normalizeEnvelopeId),
-  };
-}
-
-// --- group metadata (spec/01.md §4) ----------------------------------------
+// --- group metadata (spec/01.md §3) ----------------------------------------
 
 export function encodeCordnGroupMetadata(
   metadata: CordnGroupMetadata,
@@ -348,13 +213,6 @@ export function encodeCordnGroupMetadata(
     ...encodeField(encodeAdminPubkeys(normalized.adminPubkeys)),
     ...encodeField(encodeUtf8(normalized.icon)),
     ...encodeField(encodeUtf8(normalized.imageUrl)),
-    // First trailing field: coordinator_routing (coordinator-handoff.md
-    // §4.1). Always present so future trailing fields keep their position.
-    ...encodeField(
-      normalized.coordinatorRouting === undefined
-        ? new Uint8Array()
-        : encodeCordnCoordinatorRouting(normalized.coordinatorRouting),
-    ),
   ]);
 }
 
@@ -379,20 +237,9 @@ export function decodeCordnGroupMetadata(
     offsetAfterDescription,
   );
   const [iconBytes, offsetAfterIcon] = decodeField(bytes, offsetAfterAdmins);
-  const [imageUrlBytes, afterImageUrl] = decodeField(bytes, offsetAfterIcon);
+  const [imageUrlBytes] = decodeField(bytes, offsetAfterIcon);
 
-  // The first trailing field is coordinator_routing (coordinator-handoff.md
-  // §4.1); further trailing fields come from future versions and are ignored
-  // (spec/01.md §4).
-  let coordinatorRouting: CordnCoordinatorRouting | undefined;
-  if (afterImageUrl < bytes.length) {
-    const [routingBytes, afterRouting] = decodeField(bytes, afterImageUrl);
-    offset = afterRouting;
-    if (routingBytes.length > 0) {
-      coordinatorRouting = decodeCordnCoordinatorRouting(routingBytes);
-    }
-  }
-
+  // Unknown trailing fields from future versions are ignored (spec/01.md §4).
   const adminPubkeys = decodeAdminPubkeys(adminPubkeysBytes);
 
   return {
@@ -401,7 +248,6 @@ export function decodeCordnGroupMetadata(
     adminPubkeys: adminPubkeys.length > 0 ? adminPubkeys : undefined,
     icon: decodeUtf8(iconBytes).trim() || undefined,
     imageUrl: decodeUtf8(imageUrlBytes).trim() || undefined,
-    coordinatorRouting,
   };
 }
 
@@ -450,27 +296,4 @@ export function createCordnMetadataCapabilities(): Capabilities {
   }
 
   return capabilities;
-}
-
-// --- routing void rule (coordinator-handoff.md §4.4/§14) -------------------
-
-/** A routing update whose new `active` is not a declared fallback of the
- *  previous state is void — the routing change is discarded (the rest of the
- *  metadata still applies). Enforced at every metadata adoption so a later
- *  re-derivation from the group context cannot smuggle it back in. */
-export function metadataWithVoidedRouting(
-  previous: CordnGroupMetadata | undefined,
-  incoming: CordnGroupMetadata | undefined,
-): { metadata: CordnGroupMetadata | undefined; voided: boolean } {
-  const old = previous?.coordinatorRouting;
-  const next = incoming?.coordinatorRouting;
-  if (
-    old &&
-    next &&
-    next.active.pubkey !== old.active.pubkey &&
-    !old.fallbacks.some((f) => f.pubkey === next.active.pubkey)
-  ) {
-    return { metadata: { ...incoming, coordinatorRouting: old }, voided: true };
-  }
-  return { metadata: incoming, voided: false };
 }
