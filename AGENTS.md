@@ -18,7 +18,7 @@ Packages (`packages/*`):
 
 - [`@cordn/core`](packages/core/src/) — shared foundation: wire contracts
   (zod schemas + types + method names), leaf codecs (base64, MLS framing,
-  last-resort key-package extension, group metadata + coordinator routing),
+  last-resort key-package extension, group metadata),
   and consumed-ref value types.
   Transport-agnostic, dependency-light. Everything depends on this.
 - [`@cordn/coordinator`](packages/coordinator/src/) — core delivery-service
