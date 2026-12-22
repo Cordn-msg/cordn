@@ -162,6 +162,16 @@ export interface CreateGroupOptions {
   coordinatorKey?: string;
 }
 
+/**
+ * Envelope overrides for {@link CliSession.sendMessage}. The defaults are the
+ * chat message kind (9) and no tags; an application that carries other kinds in
+ * the group (a reaction, a pin) sets them here.
+ */
+export interface SendMessageOptions {
+  kind?: UnsignedEvent["kind"];
+  tags?: UnsignedEvent["tags"];
+}
+
 export interface ConversationView {
   synced: StoredMessage[];
   messages: StoredMessage[];

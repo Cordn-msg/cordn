@@ -59,6 +59,7 @@ import type {
   CreateGroupOptions,
   GroupSessionState,
   KeyPackageSummary,
+  SendMessageOptions,
   SessionStatus,
   SyncIssue,
   StoredKeyPackage,
@@ -105,6 +106,7 @@ export type {
   CreateGroupOptions,
   GroupSessionState,
   KeyPackageSummary,
+  SendMessageOptions,
   SessionStatus,
   StoredKeyPackage,
   StoredMessage,
@@ -1004,9 +1006,17 @@ export class CliSession {
     return group;
   }
 
+  /**
+   * Posts a group message. `options` overrides the envelope's kind and tags,
+   * which default to the chat message kind (9) and no tags, so an application
+   * can carry other kinds in the group (a reaction, a pin) over the same path.
+   */
   async sendMessage(
     groupAlias: string,
     content: string,
+    // Optional without a default, so callers can feature-detect it via
+    // sendMessage.length (a defaulted parameter is not counted).
+    options?: SendMessageOptions,
   ): Promise<StoredMessage> {
     return this.runGroupOperation(groupAlias, async () => {
       const group = this.getGroup(groupAlias);
@@ -1018,6 +1028,8 @@ export class CliSession {
         event: createUnsignedCordnMessageEvent({
           pubkey: this.stablePubkey,
           content,
+          kind: options?.kind,
+          tags: options?.tags,
         }),
         authenticatedData: encodeAuthenticatedSender(this.stablePubkey),
       });
