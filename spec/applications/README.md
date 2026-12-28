@@ -97,3 +97,4 @@ Do not write an application specification when:
 - [`welcome-delivery.md`](welcome-delivery.md) — Coordinator-mediated Welcome delivery and the invitee membership-boundary cursor hint
 - [`calendar-events.md`](calendar-events.md) — NIP-52 calendar events and RSVPs as addressable sealed group messages: one implicit calendar per group, in-place revisions, author cancellation, and one latest-wins RSVP per account
 - [`live-signals.md`](live-signals.md) — Generic primitive for non-persistent coordinator-fanout live signals as sealed, MLS-leaf-signed Nostr-shaped envelopes with client heartbeat leases and no cursors; use cases are defined by separate application specifications
+- [`account-identity-proof.md`](account-identity-proof.md) — MLS sender-leaf authentication of application messages and optional Nostr account identity proofs (kind 450, component `0x8009` in leaf `app_data_dictionary`) with non-blocking confirmation semantics
