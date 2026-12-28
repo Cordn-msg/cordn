@@ -1207,3 +1207,257 @@ describe("Coordinator group message flow", () => {
     subscription.unsubscribe();
   });
 });
+
+describe("Coordinator live signals", () => {
+  test("posts live signals without touching storage, cursors, or routing", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const first = coordinator.postGroupMessage({
+      groupId: "live-durable",
+      opaqueMessage: Uint8Array.of(1),
+    });
+
+    const batch = coordinator.postLiveGroupMessages([
+      { groupId: "live-durable", opaqueMessage: Uint8Array.of(2) },
+      { groupId: "live-other", opaqueMessage: Uint8Array.of(3) },
+    ]);
+
+    expect(batch.map((record) => record.groupId)).toEqual([
+      "live-durable",
+      "live-other",
+    ]);
+    expect(new Set(batch.map((record) => record.at)).size).toBe(1);
+    expect(coordinator.fetchGroupMessages({ groupId: "live-durable" })).toEqual(
+      [first],
+    );
+    expect(coordinator.fetchGroupMessages({ groupId: "live-other" })).toEqual(
+      [],
+    );
+    expect(coordinator.getGroupRouting("live-other")).toBeNull();
+
+    const next = coordinator.postGroupMessage({
+      groupId: "live-durable",
+      opaqueMessage: Uint8Array.of(4),
+    });
+    expect(next.cursor).toBe(2);
+
+    const single = coordinator.postLiveGroupMessage({
+      groupId: "live-durable",
+      opaqueMessage: Uint8Array.of(5),
+    });
+    expect(single).toMatchObject({ live: true, groupId: "live-durable" });
+    expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+  });
+
+  test("delivers only to opted-in streams of the group, after durable records", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const liveA = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-a" }],
+      includeLive: true,
+    });
+    const durableOnlyA = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-a" }],
+    });
+    const liveB = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-b" }],
+      includeLive: true,
+    });
+    const iterators = [liveA, durableOnlyA, liveB].map((subscription) =>
+      subscription.messages[Symbol.asyncIterator](),
+    );
+
+    const liveRecords = coordinator.postLiveGroupMessages([
+      { groupId: "live-a", opaqueMessage: Uint8Array.of(7) },
+      { groupId: "live-a", opaqueMessage: Uint8Array.of(8) },
+    ]);
+    const durableA = coordinator.postGroupMessage({
+      groupId: "live-a",
+      opaqueMessage: Uint8Array.of(1),
+    });
+    const durableB = coordinator.postGroupMessage({
+      groupId: "live-b",
+      opaqueMessage: Uint8Array.of(2),
+    });
+
+    const aLive = iterators[0]!;
+    await expect(aLive.next()).resolves.toMatchObject({
+      done: false,
+      value: { cursor: durableA.cursor, groupId: "live-a" },
+    });
+    for (const expected of liveRecords) {
+      const result = await aLive.next();
+      expect(result.value).toMatchObject({
+        live: true,
+        groupId: "live-a",
+        at: expected.at,
+      });
+    }
+
+    await expect(iterators[1]!.next()).resolves.toMatchObject({
+      done: false,
+      value: { cursor: durableA.cursor, groupId: "live-a" },
+    });
+    await expect(iterators[2]!.next()).resolves.toMatchObject({
+      done: false,
+      value: { cursor: durableB.cursor, groupId: "live-b" },
+    });
+
+    for (const subscription of [liveA, durableOnlyA, liveB]) {
+      subscription.unsubscribe();
+    }
+    expect(coordinator.getActiveSubscriptionCount()).toBe(0);
+  });
+
+  test("drops signals during replay and never replays them to new subscribers", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const first = coordinator.postGroupMessage({
+      groupId: "live-replay",
+      opaqueMessage: Uint8Array.of(1),
+    });
+    const second = coordinator.postGroupMessage({
+      groupId: "live-replay",
+      opaqueMessage: Uint8Array.of(2),
+    });
+
+    const subscription = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-replay" }],
+      includeLive: true,
+    });
+    const iterator = subscription.messages[Symbol.asyncIterator]();
+
+    // Subscription is mid-replay here: this signal must be dropped.
+    coordinator.postLiveGroupMessage({
+      groupId: "live-replay",
+      opaqueMessage: Uint8Array.of(9),
+    });
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { cursor: first.cursor },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { cursor: second.cursor },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const afterReplay = coordinator.postLiveGroupMessage({
+      groupId: "live-replay",
+      opaqueMessage: Uint8Array.of(7),
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: {
+        live: true,
+        groupId: "live-replay",
+        at: afterReplay.at,
+      },
+    });
+
+    const fresh = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-replay", afterCursor: second.cursor }],
+      includeLive: true,
+    });
+    const freshIterator = fresh.messages[Symbol.asyncIterator]();
+    const newest = coordinator.postLiveGroupMessage({
+      groupId: "live-replay",
+      opaqueMessage: Uint8Array.of(8),
+    });
+    await expect(freshIterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { live: true, at: newest.at },
+    });
+
+    subscription.unsubscribe();
+    fresh.unsubscribe();
+  });
+
+  test("drops oldest signals on overflow without aborting and keeps durable order", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const subscription = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-overflow" }],
+      includeLive: true,
+    });
+    const iterator = subscription.messages[Symbol.asyncIterator]();
+
+    const firstDurable = coordinator.postGroupMessage({
+      groupId: "live-overflow",
+      opaqueMessage: Uint8Array.of(1),
+    });
+    for (let index = 0; index < 70; index += 1) {
+      coordinator.postLiveGroupMessage({
+        groupId: "live-overflow",
+        opaqueMessage: Uint8Array.of(index),
+      });
+    }
+    const secondDurable = coordinator.postGroupMessage({
+      groupId: "live-overflow",
+      opaqueMessage: Uint8Array.of(2),
+    });
+    const thirdDurable = coordinator.postGroupMessage({
+      groupId: "live-overflow",
+      opaqueMessage: Uint8Array.of(3),
+    });
+
+    const durableResults = [
+      await iterator.next(),
+      await iterator.next(),
+      await iterator.next(),
+    ];
+    expect(
+      durableResults.map(
+        (result) => (result.value as { cursor: number }).cursor,
+      ),
+    ).toEqual([firstDurable.cursor, secondDurable.cursor, thirdDurable.cursor]);
+
+    const signalBytes: number[] = [];
+    for (let index = 0; index < 64; index += 1) {
+      const result = await iterator.next();
+      const value = result.value as {
+        live?: boolean;
+        opaqueMessage?: Uint8Array;
+      };
+      expect(value.live).toBe(true);
+      signalBytes.push(value.opaqueMessage![0]!);
+    }
+    expect(signalBytes[0]).toBe(6);
+    expect(signalBytes[63]).toBe(69);
+    expect(coordinator.getActiveSubscriptionCount()).toBe(1);
+
+    coordinator.postLiveGroupMessage({
+      groupId: "live-overflow",
+      opaqueMessage: Uint8Array.of(99),
+    });
+    const tail = await iterator.next();
+    expect((tail.value as { opaqueMessage: Uint8Array }).opaqueMessage[0]).toBe(
+      99,
+    );
+    subscription.unsubscribe();
+  });
+
+  test("bounds queued signal bytes by dropping the oldest", async () => {
+    const coordinator = new Coordinator({ cleanupIntervalMs: 0 });
+    const subscription = coordinator.subscribeManyGroupMessages({
+      groups: [{ groupId: "live-bytes" }],
+      includeLive: true,
+    });
+    const iterator = subscription.messages[Symbol.asyncIterator]();
+
+    coordinator.postLiveGroupMessage({
+      groupId: "live-bytes",
+      opaqueMessage: new Uint8Array(600 * 1024),
+    });
+    coordinator.postLiveGroupMessage({
+      groupId: "live-bytes",
+      opaqueMessage: new Uint8Array(600 * 1024).fill(1),
+    });
+
+    const result = await iterator.next();
+    const value = result.value as { opaqueMessage: Uint8Array };
+    expect(value.opaqueMessage).toHaveLength(600 * 1024);
+    expect(value.opaqueMessage[0]).toBe(1);
+
+    subscription.unsubscribe();
+    await expect(iterator.next()).resolves.toEqual({
+      value: undefined,
+      done: true,
+    });
+  });
+});

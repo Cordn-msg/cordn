@@ -9,6 +9,7 @@ export type {
   GroupEvent,
   GroupListEntry,
   GroupWatchStatus,
+  LiveSignalEvent,
   WatchEvent,
 } from "./session.ts";
 export type {

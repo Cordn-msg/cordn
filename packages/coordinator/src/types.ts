@@ -57,6 +57,13 @@ export interface GroupMessageRecord {
   createdAt: number;
 }
 
+export interface LiveGroupMessageRecord {
+  live: true;
+  groupId: string;
+  opaqueMessage: Uint8Array;
+  at: number;
+}
+
 export interface PublishKeyPackageInput {
   stablePubkey: string;
   keyPackage: KeyPackage;
@@ -84,6 +91,8 @@ export interface PostGroupMessageInput {
   groupId: string;
 }
 
+export type PostLiveGroupMessageInput = PostGroupMessageInput;
+
 export interface FetchGroupMessagesInput {
   groupId: string;
   afterCursor?: number;
@@ -102,7 +111,9 @@ export interface FetchManyGroupMessagesInput {
   groups: FetchGroupMessagesInput[];
 }
 
-export type SubscribeManyGroupMessagesInput = FetchManyGroupMessagesInput;
+export type SubscribeManyGroupMessagesInput = FetchManyGroupMessagesInput & {
+  includeLive?: boolean;
+};
 
 export interface FetchManyPendingJoinRequestsInput {
   groups: { groupId: string }[];

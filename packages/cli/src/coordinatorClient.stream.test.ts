@@ -1,6 +1,9 @@
 import { describe, expect, test } from "vitest";
 import type { GroupMessage } from "@cordn/core";
-import { decodeGroupMessageStream } from "./coordinatorClient.ts";
+import {
+  decodeGroupMessageStream,
+  decodeGroupStream,
+} from "./coordinatorClient.ts";
 
 const first: GroupMessage = {
   cursor: 1,
@@ -40,5 +43,29 @@ describe("decodeGroupMessageStream", () => {
         secondWire.slice(23),
       ]),
     ).resolves.toEqual([first, second]);
+  });
+});
+
+describe("decodeGroupStream", () => {
+  test("yields mixed durable and live records across split chunks", async () => {
+    const live = {
+      live: true as const,
+      gid: "group-a",
+      msg_64: "bGl2ZQ==",
+      at: 102,
+    };
+    const wire = `${JSON.stringify(first)}\n${JSON.stringify(live)}\n${JSON.stringify(second)}\n`;
+
+    async function* input(): AsyncGenerator<{ value: string }> {
+      yield { value: wire.slice(0, 13) };
+      yield { value: wire.slice(13, 55) };
+      yield { value: wire.slice(55) };
+    }
+
+    const records = [];
+    for await (const record of decodeGroupStream(input())) {
+      records.push(record);
+    }
+    expect(records).toEqual([first, live, second]);
   });
 });

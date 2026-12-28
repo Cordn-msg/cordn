@@ -366,6 +366,7 @@ describe("oversized open-stream records (CEP-41)", () => {
 
         expect(first.done).toBe(false);
         if (first.done) throw new Error("Subscription closed before replay");
+        if ("live" in first.value) throw new Error("Unexpected live frame");
         expect(first.value.cursor).toBe(posted.cursor);
         expect(first.value.msg_64).toBe(encodeBase64(created.encodedMessage));
 
@@ -381,6 +382,7 @@ describe("oversized open-stream records (CEP-41)", () => {
         expect(second.done).toBe(false);
         if (second.done)
           throw new Error("Subscription closed before live delivery");
+        if ("live" in second.value) throw new Error("Unexpected live frame");
         expect(second.value.cursor).toBe(livePosted.cursor);
         expect(second.value.msg_64).toBe(encodeBase64(created.encodedMessage));
         await subscription.abort("test complete");

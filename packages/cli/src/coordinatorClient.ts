@@ -21,8 +21,13 @@ import {
   fetchPendingWelcomesOutputSchema,
   listAvailableKeyPackagesOutputSchema,
   normalizePubkeyReference,
+  type LiveGroupMessage,
   type PostGroupMessageInput,
   postGroupMessageOutputSchema,
+  type PostLiveGroupMessageInput,
+  postLiveGroupMessageOutputSchema,
+  type PostLiveGroupMessagesInput,
+  postLiveGroupMessagesOutputSchema,
   type PublishKeyPackageInput,
   publishKeyPackageOutputSchema,
   storeJoinRequestOutputSchema,
@@ -37,6 +42,8 @@ import {
   type ListAvailableKeyPackagesInput,
   type ListAvailableKeyPackagesOutput,
   type PostGroupMessageOutput,
+  type PostLiveGroupMessageOutput,
+  type PostLiveGroupMessagesOutput,
   type PublishKeyPackageOutput,
   type RemoveKeyPackagesInput,
   type RemoveKeyPackagesOutput,
@@ -47,6 +54,7 @@ import {
   type StoreWelcomeInput,
   type StoreWelcomeOutput,
   groupMessageSchema,
+  liveGroupMessageSchema,
   removeKeyPackagesOutputSchema,
 } from "@cordn/core";
 
@@ -78,13 +86,19 @@ export type coordinatorClient = {
   PostGroupMessage: (
     input: PostGroupMessageInput,
   ) => Promise<PostGroupMessageOutput>;
+  PostLiveGroupMessage: (
+    input: PostLiveGroupMessageInput,
+  ) => Promise<PostLiveGroupMessageOutput>;
+  PostLiveGroupMessages: (
+    input: PostLiveGroupMessagesInput,
+  ) => Promise<PostLiveGroupMessagesOutput>;
   FetchManyGroupMessages: (
     input: FetchManyGroupMessagesInput,
   ) => Promise<FetchManyGroupMessagesOutput>;
   SubscribeManyGroupMessages: (
     input: SubscribeManyGroupMessagesInput,
   ) => Promise<{
-    stream: AsyncIterable<GroupMessage>;
+    stream: AsyncIterable<GroupMessage | LiveGroupMessage>;
     result: Promise<SubscribeManyGroupMessagesOutput>;
     abort: (reason?: string) => Promise<void>;
   }>;
@@ -139,10 +153,23 @@ function parseWireGroupMessage(value: string): GroupMessage {
   return groupMessageSchema.parse(JSON.parse(value));
 }
 
-/** @internal Accepts legacy one-record chunks and newline-delimited fragments. */
-export async function* decodeGroupMessageStream(
+function parseWireStreamRecord(value: string): GroupMessage | LiveGroupMessage {
+  const parsed: unknown = JSON.parse(value);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "live" in parsed &&
+    parsed.live === true
+  ) {
+    return liveGroupMessageSchema.parse(parsed);
+  }
+  return groupMessageSchema.parse(parsed);
+}
+
+async function* decodeStreamRecords<T>(
   chunks: AsyncIterable<{ value: string }>,
-): AsyncGenerator<GroupMessage> {
+  parse: (value: string) => T,
+): AsyncGenerator<T> {
   let buffer = "";
 
   for await (const chunk of chunks) {
@@ -152,13 +179,13 @@ export async function* decodeGroupMessageStream(
     while (newlineIndex >= 0) {
       const record = buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
-      if (record.length > 0) yield parseWireGroupMessage(record);
+      if (record.length > 0) yield parse(record);
       newlineIndex = buffer.indexOf("\n");
     }
 
     if (buffer.trim().length === 0) continue;
     try {
-      const record = parseWireGroupMessage(buffer);
+      const record = parse(buffer);
       yield record;
       buffer = "";
     } catch (error) {
@@ -166,7 +193,21 @@ export async function* decodeGroupMessageStream(
     }
   }
 
-  if (buffer.trim().length > 0) yield parseWireGroupMessage(buffer);
+  if (buffer.trim().length > 0) yield parse(buffer);
+}
+
+/** @internal Accepts legacy one-record chunks and newline-delimited fragments. */
+export async function* decodeGroupMessageStream(
+  chunks: AsyncIterable<{ value: string }>,
+): AsyncGenerator<GroupMessage> {
+  yield* decodeStreamRecords(chunks, parseWireGroupMessage);
+}
+
+/** @internal Like {@link decodeGroupMessageStream}, also yielding live frames. */
+export async function* decodeGroupStream(
+  chunks: AsyncIterable<{ value: string }>,
+): AsyncGenerator<GroupMessage | LiveGroupMessage> {
+  yield* decodeStreamRecords(chunks, parseWireStreamRecord);
 }
 
 export class cordnClient implements coordinatorClient {
@@ -514,6 +555,28 @@ export class cordnClient implements coordinatorClient {
     );
   }
 
+  async PostLiveGroupMessage(
+    input: PostLiveGroupMessageInput,
+  ): Promise<PostLiveGroupMessageOutput> {
+    return this.call(
+      "ephemeral",
+      COORDINATOR_METHODS.postLiveGroupMessage,
+      input,
+      postLiveGroupMessageOutputSchema,
+    );
+  }
+
+  async PostLiveGroupMessages(
+    input: PostLiveGroupMessagesInput,
+  ): Promise<PostLiveGroupMessagesOutput> {
+    return this.call(
+      "ephemeral",
+      COORDINATOR_METHODS.postLiveGroupMessages,
+      input,
+      postLiveGroupMessagesOutputSchema,
+    );
+  }
+
   async FetchManyGroupMessages(
     input: FetchManyGroupMessagesInput,
   ): Promise<FetchManyGroupMessagesOutput> {
@@ -536,7 +599,7 @@ export class cordnClient implements coordinatorClient {
   async SubscribeManyGroupMessages(
     input: SubscribeManyGroupMessagesInput,
   ): Promise<{
-    stream: AsyncIterable<GroupMessage>;
+    stream: AsyncIterable<GroupMessage | LiveGroupMessage>;
     result: Promise<SubscribeManyGroupMessagesOutput>;
     abort: (reason?: string) => Promise<void>;
   }> {
@@ -552,7 +615,7 @@ export class cordnClient implements coordinatorClient {
     input: object,
     schema: ZodType<TOutput>,
   ): Promise<{
-    stream: AsyncIterable<GroupMessage>;
+    stream: AsyncIterable<GroupMessage | LiveGroupMessage>;
     result: Promise<TOutput>;
     abort: (reason?: string) => Promise<void>;
   }> {
@@ -566,9 +629,9 @@ export class cordnClient implements coordinatorClient {
     });
     void call.stream.closed.catch(() => undefined);
 
-    const stream: AsyncIterable<GroupMessage> = {
+    const stream: AsyncIterable<GroupMessage | LiveGroupMessage> = {
       async *[Symbol.asyncIterator]() {
-        yield* decodeGroupMessageStream(call.stream);
+        yield* decodeGroupStream(call.stream);
       },
     };
 

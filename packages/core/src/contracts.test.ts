@@ -9,12 +9,18 @@ import {
   MAX_COORDINATOR_GROUPS_PER_REQUEST,
   MAX_COORDINATOR_IDENTIFIER_CHARS,
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
+  MAX_COORDINATOR_LIVE_BATCH_SIGNALS,
+  MAX_COORDINATOR_LIVE_BATCH_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
   MAX_COORDINATOR_PAGE_LIMIT,
   MAX_COORDINATOR_SEARCH_PUBKEYS_PER_REQUEST,
+  liveGroupMessageSchema,
   postGroupMessageInputSchema,
+  postLiveGroupMessageInputSchema,
+  postLiveGroupMessagesInputSchema,
   publishKeyPackageInputSchema,
   storeWelcomeInputSchema,
+  subscribeManyGroupMessagesInputSchema,
 } from "./contracts.ts";
 
 const base64OfLength = (bytes: number) =>
@@ -179,5 +185,72 @@ describe("coordinator input bounds", () => {
         limit: 1,
       }).success,
     ).toBe(true);
+  });
+});
+
+describe("live signal contracts", () => {
+  test("bounds batches, allows duplicate groups, and caps combined payload", () => {
+    const signal = { gid: "group", msg_64: base64OfLength(4) };
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({
+        signals: [signal, signal],
+      }).success,
+    ).toBe(true);
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({ signals: [] }).success,
+    ).toBe(false);
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({
+        signals: Array.from(
+          { length: MAX_COORDINATOR_LIVE_BATCH_SIGNALS + 1 },
+          () => signal,
+        ),
+      }).success,
+    ).toBe(false);
+
+    const half = { gid: "group", msg_64: base64OfLength(700_000) };
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({ signals: [half, half] })
+        .success,
+    ).toBe(false);
+    expect(
+      postLiveGroupMessagesInputSchema.safeParse({
+        signals: [
+          {
+            gid: "group",
+            msg_64: base64OfLength(MAX_COORDINATOR_LIVE_BATCH_BYTES),
+          },
+        ],
+      }).success,
+    ).toBe(true);
+    expect(postLiveGroupMessageInputSchema.safeParse(signal).success).toBe(
+      true,
+    );
+  });
+
+  test("include_live is an optional boolean and live frames carry no cursor", () => {
+    expect(
+      subscribeManyGroupMessagesInputSchema.parse({ groups: [{ gid: "g" }] }),
+    ).toEqual({ groups: [{ gid: "g" }] });
+    expect(
+      subscribeManyGroupMessagesInputSchema.parse({
+        groups: [{ gid: "g" }],
+        include_live: true,
+      }),
+    ).toEqual({ groups: [{ gid: "g" }], include_live: true });
+    expect(
+      subscribeManyGroupMessagesInputSchema.safeParse({
+        groups: [{ gid: "g" }],
+        include_live: "yes",
+      }).success,
+    ).toBe(false);
+
+    const frame = liveGroupMessageSchema.parse({
+      live: true,
+      gid: "g",
+      msg_64: "AAEC",
+      at: 1,
+    });
+    expect(frame).toEqual({ live: true, gid: "g", msg_64: "AAEC", at: 1 });
   });
 });

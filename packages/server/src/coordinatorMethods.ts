@@ -17,12 +17,15 @@ import {
 import {
   isLastResortKeyPackage,
   MAX_COORDINATOR_KEY_PACKAGE_BYTES,
+  MAX_COORDINATOR_LIVE_BATCH_BYTES,
   MAX_COORDINATOR_MLS_PAYLOAD_BYTES,
   normalizePubkeyReference,
+  type LiveGroupMessage,
 } from "@cordn/core";
 import type {
   GroupMessageRecord,
   JoinRequestRecord,
+  LiveGroupMessageRecord,
   WelcomeQueueRecord,
 } from "@cordn/coordinator";
 import { Coordinator } from "@cordn/coordinator";
@@ -41,6 +44,10 @@ import {
   listAvailableKeyPackagesOutputSchema,
   postGroupMessageInputSchema,
   postGroupMessageOutputSchema,
+  postLiveGroupMessageInputSchema,
+  postLiveGroupMessageOutputSchema,
+  postLiveGroupMessagesInputSchema,
+  postLiveGroupMessagesOutputSchema,
   publishKeyPackageInputSchema,
   publishKeyPackageOutputSchema,
   removeKeyPackagesInputSchema,
@@ -347,6 +354,30 @@ function encodeWireMessage(record: GroupMessageRecord): string {
 
   const encoded = JSON.stringify(mapGroupMessage(record));
   wireMessageByRecord.set(record, encoded);
+  return encoded;
+}
+
+function mapLiveGroupMessage(
+  record: Pick<LiveGroupMessageRecord, "groupId" | "opaqueMessage" | "at">,
+): LiveGroupMessage {
+  return {
+    live: true,
+    gid: record.groupId,
+    msg_64: encodeBase64(record.opaqueMessage),
+    at: record.at,
+  };
+}
+
+const wireLiveMessageByRecord = new WeakMap<LiveGroupMessageRecord, string>();
+
+function encodeWireLiveMessage(record: LiveGroupMessageRecord): string {
+  const cached = wireLiveMessageByRecord.get(record);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const encoded = JSON.stringify(mapLiveGroupMessage(record));
+  wireLiveMessageByRecord.set(record, encoded);
   return encoded;
 }
 
@@ -931,6 +962,64 @@ export class CoordinatorAdapter {
     };
   }
 
+  postLiveGroupMessage(input: z.infer<typeof postLiveGroupMessageInputSchema>) {
+    this.chargeInboundBytes(
+      COORDINATOR_METHODS.postLiveGroupMessage,
+      input.msg_64.length,
+    );
+    const record = this.coordinator.postLiveGroupMessage({
+      opaqueMessage: decodeOpaqueMessageBase64(input.msg_64),
+      groupId: input.gid,
+    });
+
+    this.recordOperation("postLiveGroupMessage");
+
+    return {
+      content: [],
+      structuredContent: {
+        gid: record.groupId,
+        at: record.at,
+      },
+    };
+  }
+
+  postLiveGroupMessages(
+    input: z.infer<typeof postLiveGroupMessagesInputSchema>,
+  ) {
+    this.chargeInboundBytes(
+      COORDINATOR_METHODS.postLiveGroupMessages,
+      input.signals.reduce((total, signal) => total + signal.msg_64.length, 0),
+    );
+
+    // Validate and decode every item before fanning any out (all-or-nothing),
+    // then enforce the decoded total the base64-length bound only approximates.
+    let decodedBytes = 0;
+    const signals = input.signals.map((signal) => {
+      const opaqueMessage = decodeOpaqueMessageBase64(signal.msg_64);
+      decodedBytes += opaqueMessage.byteLength;
+      return { groupId: signal.gid, opaqueMessage };
+    });
+    if (decodedBytes > MAX_COORDINATOR_LIVE_BATCH_BYTES) {
+      throw new Error(
+        `Invalid msg_64: batch payload exceeds ${MAX_COORDINATOR_LIVE_BATCH_BYTES} bytes`,
+      );
+    }
+
+    const records = this.coordinator.postLiveGroupMessages(signals);
+
+    this.recordOperation("postLiveGroupMessages");
+
+    return {
+      content: [],
+      structuredContent: {
+        signals: records.map((record) => ({
+          gid: record.groupId,
+          at: record.at,
+        })),
+      },
+    };
+  }
+
   fetchManyGroupMessages(
     input: z.infer<typeof fetchManyGroupMessagesInputSchema>,
   ) {
@@ -1017,6 +1106,7 @@ export class CoordinatorAdapter {
         groupId: group.gid,
         afterCursor: group.after,
       })),
+      includeLive: input.include_live === true,
     });
     const originalAbort = stream.abort.bind(stream);
     let cleanedUp = false;
@@ -1093,7 +1183,11 @@ export class CoordinatorAdapter {
         }
 
         // Cordn frames records; the SDK sizes and fragments transport events.
-        await stream.write(`${encodeWireMessage(record)}\n`);
+        const line =
+          "live" in record
+            ? encodeWireLiveMessage(record)
+            : encodeWireMessage(record);
+        await stream.write(`${line}\n`);
       }
 
       cleanupSubscriptions("complete");
@@ -1266,6 +1360,32 @@ export function registerCoordinatorMethods(
   );
 
   server.registerTool(
+    COORDINATOR_METHODS.postLiveGroupMessage,
+    {
+      description:
+        "Send a transient live signal (presence, typing, call presence) to a group's open msg_sub_many streams that set include_live. Never stored or replayed; best-effort.",
+      inputSchema: postLiveGroupMessageInputSchema,
+      outputSchema: postLiveGroupMessageOutputSchema,
+    },
+    withRateLimit(COORDINATOR_METHODS.postLiveGroupMessage, (input) =>
+      adapter.postLiveGroupMessage(input),
+    ),
+  );
+
+  server.registerTool(
+    COORDINATOR_METHODS.postLiveGroupMessages,
+    {
+      description:
+        "Send several transient live signals in one call (at most 500 items; 1 MiB combined decoded payload). Validated all-or-nothing; never stored or replayed; best-effort. Counts as one request against rate limits.",
+      inputSchema: postLiveGroupMessagesInputSchema,
+      outputSchema: postLiveGroupMessagesOutputSchema,
+    },
+    withRateLimit(COORDINATOR_METHODS.postLiveGroupMessages, (input) =>
+      adapter.postLiveGroupMessages(input),
+    ),
+  );
+
+  server.registerTool(
     COORDINATOR_METHODS.fetchManyGroupMessages,
     {
       description:
@@ -1286,7 +1406,7 @@ export function registerCoordinatorMethods(
     COORDINATOR_METHODS.subscribeManyGroupMessages,
     {
       description:
-        "Replay and stream newline-delimited MLS group-message records with independent cursors; CEP-41 chunks may split or coalesce records.",
+        "Replay and stream newline-delimited MLS group-message records with independent cursors; CEP-41 chunks may split or coalesce records. Set include_live to also receive live-signal frames ({live:true,gid,msg_64,at}) once caught up.",
       inputSchema: subscribeManyGroupMessagesInputSchema,
       outputSchema: subscribeManyGroupMessagesOutputSchema,
     },
