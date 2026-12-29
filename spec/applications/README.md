@@ -97,3 +97,6 @@ Do not write an application specification when:
 - [`welcome-delivery.md`](welcome-delivery.md) — Coordinator-mediated Welcome delivery and the invitee membership-boundary cursor hint
 - [`calendar-events.md`](calendar-events.md) — NIP-52 calendar events and RSVPs as addressable sealed group messages: one implicit calendar per group, in-place revisions, author cancellation, and one latest-wins RSVP per account
 - [`live-signals.md`](live-signals.md) — Generic primitive for non-persistent coordinator-fanout live signals as sealed, MLS-leaf-signed Nostr-shaped envelopes with client heartbeat leases and no cursors; use cases are defined by separate application specifications
+- [`presence.md`](presence.md) — Which members are online, as live signals of kind `20000`; also the tag, session, lease and id rules shared by all three live-signal applications
+- [`typing-indicators.md`](typing-indicators.md) — Which members are composing a message, as live signals of kind `20001`
+- [`call-presence.md`](call-presence.md) — Which members are in a given call, as live signals of kind `20002` kept per call id
