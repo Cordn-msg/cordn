@@ -42,6 +42,8 @@ Output:
 
 Clients that maintain state across many groups (for example periodic heartbeats for every watched group) batch several live signals into one call.
 
+This method is OPTIONAL for a coordinator. A client reads the coordinator's tool list (`tools/list`) and, where `msg_post_live_many` is not in it, posts each signal with `msg_post_live` instead.
+
 Input:
 
 ```typescript
@@ -111,7 +113,7 @@ A live envelope reuses the NIP-01 field model of [`spec/02.md`](../02.md) and ad
 - `sig` MUST NOT be present. `mls_sig` MUST be present and is defined below — it is an MLS leaf signature, not a NIP-01 Schnorr signature.
 - `created_at` is sender wall-clock metadata. It MUST NOT be used for expiry, ordering, or authorization.
 - `kind` and application tags carry no meaning in this primitive; application specifications MUST define their required values and validation.
-- Unknown top-level fields MAY be ignored; unknown extension tags MAY be ignored.
+- Unknown top-level fields MAY be ignored; unknown extension tags MUST be ignored (§4).
 
 #### 3.3 Attribution
 
@@ -139,7 +141,7 @@ The generic envelope layer validates:
 - Group association comes from the delivery frame's `gid`, the current-epoch sealing key, and the signed content; no envelope tag is required by this primitive.
 - Application-specific tag and state validation happens after envelope validation and belongs to the application specification.
 
-Malformed, unopenable, unauthenticated, or misplaced live signals MUST be rejected or ignored. An application specification MAY ignore unknown kinds or tags it does not recognize.
+Malformed, unopenable, unauthenticated, or misplaced live signals MUST be rejected or ignored. Receivers MUST ignore a tag they do not recognize and MUST NOT reject the signal because of it. Unknown kinds MAY be ignored.
 
 ### 5. Heartbeats and State
 
@@ -162,7 +164,7 @@ The coordinator holds no live state and no TTL. Each client maintains in-memory 
 
 Implementations MUST agree on:
 
-- `msg_post_live` and `msg_post_live_many` input/output (including batch caps and single-request rate accounting) and the `include_live` subscription flag/frame shape (§2)
+- `msg_post_live` input/output, `msg_post_live_many` input/output where a coordinator offers that optional method (including batch caps and single-request rate accounting), and the `include_live` subscription flag/frame shape (§2)
 - no storage, replay, or cursor for live frames (§2, §1)
 - sealed payload format and current-epoch key derivation (§3.1)
 - the live envelope fields, NIP-01 `id`, the `mls_sig` field, the `"cordn-live-signal-v1"` labeled-signature content `JSON.stringify([gid, id])`, and current-member leaf verification (§3, §4)
