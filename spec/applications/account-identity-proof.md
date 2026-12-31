@@ -49,6 +49,31 @@ If the sender leaf index is missing or invalid, the epoch's ratchet tree is not 
 
 This non-fatal rejection rule applies to envelope authorship and shape failures, not to MLS cryptographic processing failures. Account identity proofs (§5) are never consulted to accept or reject an application message.
 
+#### 2.3 Credential Continuity
+
+The credential of a leaf does not change while that leaf is in the group ([`spec/00.md`](../00.md) §6). A receiver MUST compare the credential of every replacing leaf with the credential of the leaf it replaces, and MUST refuse the whole Commit if they are not identical (same credential type, same `identity` bytes, without the §2.1 normalization):
+
+- for each Update proposal in the Commit, inline or by reference: the proposal's LeafNode against the proposer's current leaf;
+- for the Commit's UpdatePath: its LeafNode against the committer's current leaf.
+
+Both comparisons use the ratchet tree as it was before any proposal in the Commit is applied. A leaf added by an Add proposal replaces nothing and is outside this rule. External Commits are refused outright (§2.4).
+
+On refusal the receiver MUST keep its previous MLS state and epoch, MUST advance its delivery cursor past the record, and SHOULD record a diagnostic. This check does not depend on account identity proofs and applies whether or not either leaf carries one.
+
+A client that refuses such a Commit stays on its epoch, while a client that applies it moves on, so the two part ways in that group. The check is therefore a requirement on every receiver rather than a local choice.
+
+#### 2.4 External Commits
+
+An MLS external Commit (RFC 9420 §12.4.3.2) lets a joiner add its own leaf, naming any account, without an Add from a current member. §2.3 does not catch this, because the new leaf need not replace one. `cordn` members join only through an Add and its Welcome ([`spec/00.md`](../00.md) §6), so:
+
+- A client MUST NOT send external Commits.
+- A receiver MUST refuse a Commit whose sender type is not `member`.
+- A receiver MUST refuse a Commit from a `member` sender that carries an ExternalInit proposal, inline or by reference.
+
+A Commit is external because of its sender type, never because of what it carries. Receivers MUST check both conditions themselves unless their MLS library does, since a library may classify a Commit by the presence of ExternalInit alone.
+
+Refusal has the same effect as in §2.3: the previous MLS state and epoch are kept, the delivery cursor advances past the record, and a diagnostic SHOULD be recorded. It does not depend on account identity proofs, and it is likewise a requirement on every receiver, because a client that applies such a Commit parts ways with those that refuse it.
+
 ### 3. Account Identity Proof Event
 
 #### 3.1 Signed Event
@@ -137,7 +162,7 @@ Additional rules:
 - There is no maximum age on `created_at` beyond the range check above.
 - The `0x0001` `app_components` listing is required on writing (§4) but is **not** required when verifying, for interoperability with leaves built by other clients.
 - An account is confirmed in a group if and only if it has at least one leaf in the current ratchet tree and **every** current tree leaf whose BasicCredential identity resolves to that account is confirmed. One unproved leaf for the same account removes confirmation for that account.
-- **Refuse nothing.** Missing, malformed, or invalid proofs MUST NOT cause rejection of a KeyPackage, Add, Welcome, Commit, or application message, and MUST NOT affect MLS processing or cursor progression. Sender leaf authentication (§2.2) is independent of proof validity.
+- **Refuse nothing over a proof.** Missing, malformed, or invalid proofs MUST NOT cause rejection of a KeyPackage, Add, Welcome, Commit, or application message, and MUST NOT affect MLS processing or cursor progression. Sender leaf authentication (§2.2) is independent of proof validity. This rule is about proofs only and does not relax credential continuity (§2.3) or the refusal of external Commits (§2.4).
 - Verification results MAY be cached, bounded in size, keyed by `(account pubkey, leaf signaturePublicKey, proof bytes)`. Any per-tree confirmed-set cache MUST be invalidated when the ratchet tree changes.
 
 ### 6. Proof Creation and Leaf Upkeep
@@ -157,6 +182,7 @@ One signature per signature key: once a valid proof is obtained for `(account, s
 If the signer is unavailable, declines, times out, or fails §3.2 validation:
 
 - Failure to obtain a proof MUST NOT by itself cause an otherwise valid KeyPackage mint, group creation, or commit to fail when a proof is optional. The client MAY proceed without a proof; the resulting unproved leaves are simply unconfirmed (§5).
+- A client MAY make the proof mandatory for its own account, and refuse to mint a KeyPackage or create a group when the signer declines. This is a local policy about what the client writes. It does not change §5: a client MUST NOT refuse other members' KeyPackages, Commits or messages because a proof is missing.
 - After a signer decline or signing failure, clients SHOULD back off background signing requests (for example, pausing background proof signing for the rest of the session) rather than retrying continuously, and MAY retry on a later session.
 - A cached proof signed by the account remains valid and SHOULD be attached when available without requesting a new signature.
 
@@ -179,7 +205,8 @@ KeyPackage lifetime policy, scheduled KeyPackage expiry renewal, and cross-devic
 ### 7. Security Considerations
 
 - **Leaf authentication versus claims.** MLS `senderData` plus leaf signatures authenticate which leaf sent an application message. AAD and envelope `pubkey` are under sender control, so trusting either to name the sender is a spoofing vulnerability (§2.2).
-- **Credential rewriting on existing leaves.** Deriving sender identity from the sender leaf's BasicCredential string still relies on that string naming the real member. If MLS processing accepts arbitrary credential-identity replacements on an existing leaf, a member can replace their credential string with another account's pubkey and pass §2.2. Clients SHOULD enforce a real MLS `authentication_service` / commit validation policy that prevents an existing leaf's credential identity from being swapped to another account without valid authorization, and high-value actions (such as admin operations) SHOULD NOT rely solely on a self-asserted credential string. An account identity proof is additional evidence because a swapped credential cannot produce a valid `0x8009` signature from the victim's Nostr key over the attacker's leaf signature key — but because proofs are non-blocking, unconfirmed status alone does not reject that message.
+- **Credential rewriting on existing leaves.** Deriving sender identity from the sender leaf's BasicCredential string still relies on that string naming the real member. If MLS processing accepts arbitrary credential-identity replacements on an existing leaf, a member can replace their credential string with another account's pubkey and pass §2.2. The leaf's own signature does not prevent this: a LeafNode is signed with the key it carries, so a valid signature says nothing about the account it names. Receivers MUST therefore refuse a Commit that changes an existing leaf's credential (§2.3), and high-value actions (such as admin operations) SHOULD NOT rely solely on a self-asserted credential string. An account identity proof is additional evidence because a swapped credential cannot produce a valid `0x8009` signature from the victim's Nostr key over the attacker's leaf signature key — but because proofs are non-blocking, unconfirmed status alone does not reject that message.
+- **Joining under another account's name.** An external Commit is signed with the key in the joiner's own new leaf, so its signature is valid whatever account that leaf names. A receiver that applied one would attribute the joiner's messages to the named account and, if that account is an admin, accept the joiner's admin actions. A missing or invalid proof would be the only visible sign, and proofs refuse nothing (§5). Because group messages are sealed under the current epoch's exporter secret ([`spec/03.md`](../03.md)), the attacker is in practice a current member or someone who holds that secret. Receivers MUST therefore refuse external Commits (§2.4).
 - **Non-authorization of `0x8009`.** A valid proof proves only that `signer_pubkey` signed a specific Ed25519 leaf signature key at `created_at`. It does not prove membership of any particular group, nor freshness after key compromise, nor correctness of the BasicCredential string if a client does not check `signer_pubkey` against it. Proof checks MUST compare `signer_pubkey` to the leaf credential identity (§5).
 - **Cross-protocol separation.** The four-tag template with `content = "Authorize this MLS leaf key for my account"` and no `d` tag is specific to this `cordn` profile. It intentionally does not reuse any other protocol's `d` tag, so a signature produced for another protocol's domain cannot be substituted here and vice versa. Exact tag order and exact content are therefore consensus-critical for signature verification.
 - **Denial of service and privacy.** Bounded verdict caches prevent memory growth from attacker-chosen proofs. ECDSA/BIP-340 verification is local CPU work over small inputs. Background self-updates add epoch churn, which is why §6.2 calls for spacing and prefers piggybacked commits. Proofs themselves are public keys and signatures already visible to group members and do not reveal message contents to coordinators.
@@ -190,6 +217,8 @@ Implementations of this profile MUST agree on all of the following:
 
 - BasicCredential identity is the UTF-8 lowercase hex Nostr pubkey (§2.1).
 - Application-message sender identity is derived from the `senderData` leaf credential in the message epoch's ratchet tree, with AAD and envelope `pubkey` matching and non-fatal cursor-advancing rejection on mismatch (§2.2).
+- A leaf's credential never changes while the leaf is in the group: a Commit that replaces a leaf with one naming a different credential, through an Update proposal or its UpdatePath, is refused whole, keeping the previous state and epoch and advancing the cursor (§2.3).
+- External Commits are never sent. A Commit whose sender type is not `member`, or one from a `member` sender that carries an ExternalInit proposal, is refused with the same effect on state, epoch and cursor (§2.4).
 - Kind `450`, `created_at` integer range `1 .. 2^53 - 1`, exact `content` `"Authorize this MLS leaf key for my account"`, and the exact four tags in order with no `d` tag (§3.1).
 - 104-byte big-endian proof layout, `0x8009` inside LeafNode `0x0006` `app_data_dictionary`, `0x8009` listed in `0x0001` `app_components` when writing, and `0x0006` in leaf capabilities (§4).
 - Verification against the leaf's `signaturePublicKey`, no age limit, `app_components` not required on verify, all-leaves rule per account, and never refusing MLS objects or messages for unproved leaves (§5).
